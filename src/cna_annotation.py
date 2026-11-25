@@ -11,13 +11,14 @@ def norm_chr(chrom) -> str:
     return str(chrom).replace('chr', '')
 
 class Segment:
-    def __init__(self, hap:str, chrom:str, start:int, end:int, label:str, mutations:dict|None=None):
+    def __init__(self, hap:str, chrom:str, start:int, end:int, label:str, mutations:dict|None=None, forward:bool=True):
         self.hap:str = hap
         self.chrom:str = chrom
         self.start:int = start # 0-based (SimChA coordinates)
         self.end:int = end # 0-based, not included
         self.label:str = label # Allele lineage: H1, H2 and one '_dup<event_id>' for each CNA event that copied it
         self.mutations:dict = mutations if mutations is not None else {} # Mutation ID -> 1-based position
+        self.forward:bool = forward # False if the segment is inverted in its contig (start and end are always reference coordinates)
 
     @property
     def length(self) -> int:
@@ -34,13 +35,26 @@ class Segment:
     def sub_segment(self, start_offset:int, end_offset:int, label:str) -> 'Segment':
 
         """
-        Function to copy part of this segment, together with its mutations
+        Function to copy part of this segment, together with its mutations. Offsets follow the segment orientation in the contig
         """
 
-        start:int = self.start + start_offset
-        end:int = self.start + end_offset
+        if self.forward:
+            start:int = self.start + start_offset
+            end:int = self.start + end_offset
+        else:
+            # Inverted segments are read from their reference end
+            start:int = self.end - end_offset
+            end:int = self.end - start_offset
         mutations:dict = {mut_id: pos for mut_id, pos in self.mutations.items() if start < pos <= end}
-        return Segment(self.hap, self.chrom, start, end, label, mutations)
+        return Segment(self.hap, self.chrom, start, end, label, mutations, self.forward)
+
+    def inverted(self) -> 'Segment':
+
+        """
+        Function to get this segment in the opposite orientation (same alleles and mutations)
+        """
+
+        return Segment(self.hap, self.chrom, self.start, self.end, self.label, self.mutations, not self.forward)
 
     def region(self) -> str:
 
@@ -48,7 +62,7 @@ class Segment:
         Region in SimChA format
         """
 
-        return f"{self.hap}>chr{self.chrom}[{self.start}:{self.end})"
+        return f"{self.hap}{'>' if self.forward else '<'}chr{self.chrom}[{self.start}:{self.end})"
 
 class TumorGenome:
     def __init__(self, chrom_sizes_path:str, sex:str):
@@ -63,6 +77,9 @@ class TumorGenome:
         chrom_sizes:list[tuple[str, int]] = []
         with open(chrom_sizes_path, 'r') as sizes:
             for line in sizes:
+                # Skip the header and comments (lines starting with '#')
+                if line.startswith('#') or not line.strip():
+                    continue
                 cols:list = line.strip().split('\t')
                 chrom_sizes.append((norm_chr(cols[0]), int(cols[1])))
 
@@ -96,6 +113,15 @@ class TumorGenome:
             offset += seg.length
         return segments
 
+    @staticmethod
+    def invert_contig(contig:list[Segment]) -> list[Segment]:
+
+        """
+        Function to invert a contig (or part of it): the order of the segments and their orientation are reversed
+        """
+
+        return [seg.inverted() for seg in reversed(contig)]
+
     def apply_cna(self, row:pd.Series):
 
         """
@@ -104,6 +130,11 @@ class TumorGenome:
 
         event_type:str = row['event_type']
         dup_suffix:str = f"_dup{row['event_id']}"
+        description:dict = dict(item.split(':') for item in str(row['description']).split(';') if ':' in item)
+
+        # Events that don't change the karyotype
+        if event_type in ['Pass', 'Skip']:
+            return
 
         # Whole genome doubling copies every contig (also the empty ones, to keep SimChA indexes)
         if event_type == 'WholeGenomeDoubling':
@@ -111,8 +142,24 @@ class TumorGenome:
             self.segments_by_chrom = None
             return
 
+        # Translocation: contigA:<index>;contigB:<index>;posA:<pos>;posB:<pos>;invertedB:<True|False>
+        if event_type == 'Translocation':
+            contig_a:list[Segment] = self.contigs[int(description['contigA'])]
+            contig_b:list[Segment] = self.contigs[int(description['contigB'])]
+            # Contig B is inverted before the exchange if the junction is inverted
+            if description['invertedB'] == 'True':
+                contig_b = self.invert_contig(contig_b)
+            pos_a:int = int(description['posA'])
+            pos_b:int = int(description['posB'])
+            length_a:int = self.contig_length(contig_a)
+            length_b:int = self.contig_length(contig_b)
+            # Reciprocal exchange of the contig ends
+            self.contigs[int(description['contigA'])] = self.copy_range(contig_a, 0, pos_a) + self.copy_range(contig_b, pos_b, length_b)
+            self.contigs[int(description['contigB'])] = self.copy_range(contig_b, 0, pos_b) + self.copy_range(contig_a, pos_a, length_a)
+            self.segments_by_chrom = None
+            return
+
         # The rest of events affect a single contig: contig:<index>;length:<length>;start:<start>;end:<end>
-        description:dict = dict(item.split(':') for item in str(row['description']).split(';') if ':' in item)
         contig_id:int = int(description['contig'])
         contig:list[Segment] = self.contigs[contig_id]
         length:int = self.contig_length(contig)
@@ -130,6 +177,11 @@ class TumorGenome:
         elif event_type in ['InternalDuplication', 'CentromereBoundDuplication']:
             # Tandem duplication: the second copy of the [start, end) range is the new one
             self.contigs[contig_id] = self.copy_range(contig, 0, end) + self.copy_range(contig, start, end, dup_suffix) + self.copy_range(contig, end, length)
+        elif event_type == 'InvertedDuplication':
+            # Same as the tandem duplication, but the new copy is inverted
+            self.contigs[contig_id] = self.copy_range(contig, 0, end) + self.invert_contig(self.copy_range(contig, start, end, dup_suffix)) + self.copy_range(contig, end, length)
+        elif event_type == 'InternalInversion':
+            self.contigs[contig_id] = self.copy_range(contig, 0, start) + self.invert_contig(self.copy_range(contig, start, end)) + self.copy_range(contig, end, length)
         else:
             raise ValueError(f"CNA event '{event_type}' is not supported when annotating mutations")
 

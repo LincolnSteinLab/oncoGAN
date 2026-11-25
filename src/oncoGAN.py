@@ -1254,11 +1254,36 @@ def pd2vcf(muts_f:pd.DataFrame, driver_muts_f:pd.DataFrame, vafs_f:list[float], 
 # CNA-SV simulations #
 ######################
 
+def add_inv_tra_events(cna_config:dict, n_inv:int, n_tra:int) -> dict:
+
+    """
+    Function to add inversions and translocations to a SimChA configuration as a new signature. They are copy number neutral events, so the expected number of CNA events doesn't change.
+    Inversion sizes are bimodal in PCAWG, so they are split in large (>=100 kb, 47%) and small inversions, with the Frac parameter fitted to each group. Translocations exchange the ends of two contigs at random positions (no Frac)
+    """
+
+    if n_inv + n_tra == 0:
+        return cna_config
+
+    events:list[dict] = [{'Type': 'InternalInversion', 'Prob': n_inv * 0.47, 'Frac': 0.152},
+                         {'Type': 'InternalInversion', 'Prob': n_inv * 0.53, 'Frac': 0.0034},
+                         {'Type': 'Translocation', 'Prob': n_tra}]
+
+    # The new signature has the same weight per event as the CNA signatures, and the total number of events increases accordingly
+    n_cna:float = cna_config['SimParams']['RateMean']
+    cna_prob:float = sum(signature['Prob'] for signature in cna_config['Signatures'])
+    cna_config['Signatures'].append({'Name': 'InvTra', 'Prob': cna_prob * (n_inv + n_tra) / n_cna, 'Events': [event for event in events if event['Prob'] > 0]})
+    cna_config['SimParams']['RateMean'] = n_cna + n_inv + n_tra
+
+    return cna_config
+
 def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:bool, prefix_list_f:tuple[str, ...]) -> tuple[dict, dict]:
-    
+
     """
     Function to simulate the CNA and SV profiles for each donor based on SimChA tool
     """
+
+    # Number of simple inversions and translocations per donor in PCAWG (pan-cancer, not enough data to do it by tumor type)
+    inv_tra_counts:pd.DataFrame = pd.read_csv('/oncoGAN/trained_models/sv_inv_tra_counts.tsv', sep='\t')
 
     cna:dict = {}
     sv:dict = {}
@@ -1277,7 +1302,11 @@ def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:
             cna_config['SimParams']['Assembly'] = 'hg19' if hg19 else 'hg38'
             cna_config['SimParams']['AutosomesOnly'] = False
             cna_config['SimParams']['Sex'] = 'Male' if sex == 'M' else 'Female'
-            
+
+            # Add inversions and translocations, using the counts of a random PCAWG donor
+            donor_inv_tra:pd.Series = inv_tra_counts.sample(n=1).iloc[0]
+            cna_config = add_inv_tra_events(cna_config, int(donor_inv_tra['n_inv']), int(donor_inv_tra['n_tra']))
+
             # Save it in the temp directory
             cna_donor_config_json:str = f'{tmp_donor_results_dir}/simcha{idx}_config.json'
             with open(cna_donor_config_json, 'w') as f:
