@@ -10,7 +10,7 @@ def norm_chr(chrom):
     Helper function to standardize chromosome names
     """
     
-    return str(chrom).lower().replace('chr', '')
+    return str(chrom).replace('chr', '')
 
 class Segment:
     def __init__(self, seg_id:int, name:str, hap:str, chrom:str, start:int, end:int, cna_id:int=0):
@@ -29,7 +29,7 @@ class Segment:
         Function to check if a given genomic position (mutation) falls within this segment
         """
 
-        return self.chrom == norm_chr(chrom) and self.start <= pos <= self.end
+        return self.chrom == chrom and self.start < pos <= self.end
     
     def extract(self, chrom:str, start:int, end:int) -> dict:
         
@@ -40,12 +40,12 @@ class Segment:
         q_chr:str = norm_chr(chrom)
         extracted:dict = {}
         for mut_id, mut in self.mutations.items():
-            if mut['chrom'] == q_chr and start <= mut['pos'] <= end:
+            if mut['chrom'] == q_chr and start < mut['pos'] <= end:
                 extracted[mut_id] = mut.copy() 
         return extracted
 
 class TumorGenome:
-    def __init__(self, fai_path:str):
+    def __init__(self, fai_path:str, sex:str):
         self.segments_dict:dict = {}
         self.next_seg_id:int = 0
 
@@ -55,7 +55,15 @@ class TumorGenome:
                 chrom:str = norm_chr(cols[0])
                 length:int = int(cols[1])
                 
-                for hap in ['H1', 'H2']:
+                # Males have one copy of X (H1) and Y (H2), females two copies of X and no Y
+                if chrom == 'X':
+                    haps:list[str] = ['H1'] if sex == 'M' else ['H1', 'H2']
+                elif chrom == 'Y':
+                    haps:list[str] = ['H1'] if sex == 'M' else []
+                else:
+                    haps:list[str] = ['H1', 'H2']
+
+                for hap in haps:
                     seg_name:str = f"{hap}>chr{chrom}[0:{length})_C1"
                     seg = Segment(
                         seg_id=self.next_seg_id,
@@ -240,14 +248,14 @@ class TumorGenome:
         Function to assign a mutation to a specific segment
         """
         
-        chrom, pos = info['#CHROM'], int(info['POS'])
+        chrom, pos = norm_chr(info['#CHROM']), int(info['POS'])
         
         candidates:list = [seg for seg in self.segments_dict.values() if seg.contains(chrom, pos)]
         if candidates:
             chosen_seg:Segment = random.choice(candidates)
             chosen_seg.mutations[mut_id] = {
                 'id': mut_id, 
-                'chrom': norm_chr(chrom), 
+                'chrom': chrom, 
                 'pos': pos,
                 'allele': chosen_seg.name,
                 'cn': chosen_seg.cna_id

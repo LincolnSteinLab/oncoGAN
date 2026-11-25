@@ -24,9 +24,8 @@ from datetime import date
 from liftover import ChainFile
 from tqdm import tqdm
 from pyfaidx import Fasta
-from Bio.Seq import Seq
 import pyranges as pr
-from cna_annotation import TumorGenome
+from cna_annotation import TumorGenome, norm_chr
 
 VERSION = "1.0.0"
 
@@ -171,7 +170,7 @@ def calo_forest_generation(load_dir:str, y_labels:list[str]|tuple[str,...]) -> p
     pred_col:str = Xy_fake_df.columns[-1]
     Xy_fake_df[pred_col] = Xy_fake_df[pred_col].apply(lambda x: model_dict['mapping'][x])
 
-    del model #release model memory
+    del model_dict #release model memory
     return Xy_fake_df
 
 def dae_reconstruction(z:pd.DataFrame, dae_model:Literal['genomic_profile']) -> pd.DataFrame:
@@ -239,13 +238,21 @@ def simulate_counts(tumor_f:str, nCases_f:int) -> pd.DataFrame:
     else:
         cases_list:list[str] = [tumor_f]*nCases_x5
     
-    # Generate samples
-    counts:pd.DataFrame = calo_forest_generation('/oncoGAN/trained_models/donor_characteristics', cases_list)
-
-    # Clean the output a bit (round, min and max boundaries)
     tumor_stats:dict = pd.read_pickle('/oncoGAN/trained_models/donor_characteristics/donor_characteristics_stats.pkl')
-    counts = counts.apply(clean_counts_apply, axis=1).dropna().reset_index(drop=True)
-    counts = counts.sample(n=nCases_f, replace=False).reset_index(drop=True)
+
+    # Generate and clean samples (round, min and max boundaries) until enough donors pass the boundaries
+    counts:pd.DataFrame = pd.DataFrame()
+    max_attempts:int = 10
+    for _ in range(max_attempts):
+        new_counts:pd.DataFrame = calo_forest_generation('/oncoGAN/trained_models/donor_characteristics', cases_list)
+        new_counts = new_counts.apply(clean_counts_apply, axis=1).dropna()
+        counts = pd.concat([counts, new_counts], ignore_index=True)
+        if counts.shape[0] >= nCases_f:
+            break
+    else:
+        raise RuntimeError(f"Unable to simulate {nCases_f} valid donors for {tumor_f} after {max_attempts} attempts (got {counts.shape[0]})")
+
+    counts = counts.sample(n=nCases_f).reset_index(drop=True)
 
     return counts
 
@@ -341,19 +348,18 @@ def simulate_signatures(counts_f:pd.DataFrame) -> dict:
         
         return (ref, alt)
     
-    def reverse_complement_sbs_apply(row:pd.Series) -> tuple[str, str, str]:
+    def reverse_complement_sbs(mut_df:pd.DataFrame) -> pd.DataFrame:
 
         """
-        Apply function to compute the reverse complement for reference and alternative alleles
+        Function to compute the reverse complement of the context, reference and alternative alleles for half of the mutations
         """
-        
-        if random.choice([True, False]):
-            context:str = str(Seq(row['contexts']).reverse_complement())
-            ref:str = str(Seq(row['ref']).reverse_complement())
-            alt:str = str(Seq(row['alt']).reverse_complement())
-            return(context, ref, alt)
-        else:
-            return(row['contexts'], row['ref'], row['alt'])
+
+        complement:dict = str.maketrans('ACGT', 'TGCA')
+        rc_mask:np.ndarray = np.random.random(mut_df.shape[0]) < 0.5
+        for col in ['contexts', 'ref', 'alt']:
+            mut_df.loc[rc_mask, col] = mut_df.loc[rc_mask, col].map(lambda seq: seq.translate(complement)[::-1])
+
+        return mut_df
 
     def process_mutations(mut_df:pd.DataFrame, mut_type:Literal['sbs', 'id']) -> pd.DataFrame:
 
@@ -399,16 +405,16 @@ def simulate_signatures(counts_f:pd.DataFrame) -> dict:
             # Extract context, ref and alt bases
             mut_df_long_expanded[['pre', 'ref', 'alt', 'post']] = mut_df_long_expanded['contexts'].str.extract(r'([A-Z])\[([A-Z])>([A-Z])\]([A-Z])')
             mut_df_long_expanded['contexts'] = mut_df_long_expanded['pre'] + mut_df_long_expanded['ref'] + mut_df_long_expanded['post']
-            mut_df_long_expanded[['contexts', 'ref', 'alt']] = mut_df_long_expanded.apply(reverse_complement_sbs_apply, axis=1, result_type='expand')
+            mut_df_long_expanded = reverse_complement_sbs(mut_df_long_expanded)
             mut_df_processed:pd.DataFrame = mut_df_long_expanded[['signature', 'contexts', 'ref', 'alt']]
         elif mut_type == 'id':
-            mut_df_long_expanded[['ref', 'alt']] = mut_df_long_expanded['contexts'].apply(assign_indel_ref_alt_apply).apply(pd.Series)
+            mut_df_long_expanded[['ref', 'alt']] = pd.DataFrame(mut_df_long_expanded['contexts'].apply(assign_indel_ref_alt_apply).tolist(), index=mut_df_long_expanded.index)
             mut_df_processed:pd.DataFrame = mut_df_long_expanded[['signature', 'contexts', 'ref', 'alt']]
             
         return mut_df_processed[['signature', 'contexts', 'ref', 'alt']]
     
     # Count how many donors present each signature
-    signatures2sim:pd.Series = (counts_f[counts_f.columns[:-1]] != 0).sum()
+    signatures2sim:pd.Series = (counts_f != 0).sum()
 
     # Prepare the list of signatures to simulate
     sbs_list:list[str] = [feature for feature, count in signatures2sim.items() for _ in range(count*100) if feature.startswith("SBS")]
@@ -459,48 +465,54 @@ def simulate_signatures(counts_f:pd.DataFrame) -> dict:
                 signatures_donor_indels = pd.concat([signatures_donor_indels, selected_indels], ignore_index=True)
                 indels = indels.drop(idx).reset_index(drop=True)
             elif signature == 'DNP':
-                while donor_dnp.shape[0] != count:
+                dnp_list:list[dict] = []
+                while len(dnp_list) != count:
                     dnp_ref:str = random.choice([f"{n1}{n2}" for n1, n2 in itertools.product(nucleotides, repeat=2)])
                     n1_alt_list:list[str] = [nt for nt in nucleotides if nt != dnp_ref[0]]
                     n2_alt_list:list[str] = [nt for nt in nucleotides if nt != dnp_ref[1]]
                     dnp_alt:str = random.choice([f"{n1}{n2}" for n1, n2 in itertools.product(n1_alt_list, n2_alt_list)])
-                    selected_dnp:pd.DataFrame = pd.DataFrame({'signature':['DNP'], 'contexts':['DNP'], 'ref':[dnp_ref], 'alt':[dnp_alt]})
-                    donor_dnp = pd.concat([donor_dnp, selected_dnp], ignore_index=True)
+                    dnp_list.append({'signature':'DNP', 'contexts':'DNP', 'ref':dnp_ref, 'alt':dnp_alt})
+                donor_dnp = pd.DataFrame(dnp_list)
             elif signature == 'TNP':
-                while donor_tnp.shape[0] != count:
+                tnp_list:list[dict] = []
+                while len(tnp_list) != count:
                     tnp_ref:str = random.choice([f"{n1}{n2}{n3}" for n1, n2, n3 in itertools.product(nucleotides, repeat=3)])
                     n1_alt_list:list[str] = [nt for nt in nucleotides if nt != tnp_ref[0]]
                     n2_alt_list:list[str] = [nt for nt in nucleotides if nt != tnp_ref[1]]
                     n3_alt_list:list[str] = [nt for nt in nucleotides if nt != tnp_ref[2]]
                     tnp_alt:str = random.choice([f"{n1}{n2}{n3}" for n1, n2, n3 in itertools.product(n1_alt_list, n2_alt_list, n3_alt_list)])
-                    selected_tnp:pd.DataFrame = pd.DataFrame({'signature':['TNP'], 'contexts':['TNP'], 'ref':[tnp_ref], 'alt':[tnp_alt]})
-                    donor_tnp = pd.concat([donor_tnp, selected_tnp], ignore_index=True)
+                    tnp_list.append({'signature':'TNP', 'contexts':'TNP', 'ref':tnp_ref, 'alt':tnp_alt})
+                donor_tnp = pd.DataFrame(tnp_list)
             elif signature == 'medium_ins':
-                while donor_medium_ins.shape[0] != count:
+                medium_ins_list:list[dict] = []
+                while len(medium_ins_list) != count:
                     medium_ins_ref:str = random.choice(nucleotides)
                     medium_ins_alt:str = ''.join(random.choices(nucleotides, k=random.randint(6,10)))
-                    selected_medium_ins:pd.DataFrame = pd.DataFrame({'signature':['medium_ins'], 'contexts':['medium_ins'], 'ref':[medium_ins_ref], 'alt':[medium_ins_alt]})
-                    donor_medium_ins = pd.concat([donor_medium_ins, selected_medium_ins], ignore_index=True)
+                    medium_ins_list.append({'signature':'medium_ins', 'contexts':'medium_ins', 'ref':medium_ins_ref, 'alt':medium_ins_alt})
+                donor_medium_ins = pd.DataFrame(medium_ins_list)
             elif signature == 'big_ins':
-                while donor_big_ins.shape[0] != count:
+                big_ins_list:list[dict] = []
+                while len(big_ins_list) != count:
                     big_ins_ref:str = random.choice(nucleotides)
                     big_ins_alt:str = ''.join(random.choices(nucleotides, k=random.randint(11,25)))
-                    selected_big_ins:pd.DataFrame = pd.DataFrame({'signature':['big_ins'], 'contexts':['big_ins'], 'ref':[big_ins_ref], 'alt':[big_ins_alt]})
-                    donor_big_ins = pd.concat([donor_big_ins, selected_big_ins], ignore_index=True)
+                    big_ins_list.append({'signature':'big_ins', 'contexts':'big_ins', 'ref':big_ins_ref, 'alt':big_ins_alt})
+                donor_big_ins = pd.DataFrame(big_ins_list)
             elif signature == 'medium_del':
-                while donor_medium_del.shape[0] != count:
+                medium_del_list:list[dict] = []
+                while len(medium_del_list) != count:
                     medium_del_ref:int = random.randint(6,10)
                     medium_del_alt:str = random.choice(nucleotides)
-                    selected_medium_del:pd.DataFrame = pd.DataFrame({'signature':['medium_del'], 'contexts':['medium_del'], 'ref':[medium_del_ref], 'alt':[medium_del_alt]})
-                    donor_medium_del = pd.concat([donor_medium_del, selected_medium_del], ignore_index=True)
+                    medium_del_list.append({'signature':'medium_del', 'contexts':'medium_del', 'ref':medium_del_ref, 'alt':medium_del_alt})
+                donor_medium_del = pd.DataFrame(medium_del_list)
             elif signature == 'big_del':
-                while donor_big_del.shape[0] != count:
+                big_del_list:list[dict] = []
+                while len(big_del_list) != count:
                     big_del_ref:int = random.randint(11,25)
                     big_del_alt:str = random.choice(nucleotides)
-                    selected_big_del:pd.DataFrame = pd.DataFrame({'signature':['big_del'], 'contexts':['big_del'], 'ref':[big_del_ref], 'alt':[big_del_alt]})
-                    donor_big_del = pd.concat([donor_big_del, selected_big_del], ignore_index=True)
+                    big_del_list.append({'signature':'big_del', 'contexts':'big_del', 'ref':big_del_ref, 'alt':big_del_alt})
+                donor_big_del = pd.DataFrame(big_del_list)
         
-        if sbs is not None:
+        if sbs is not None and not signatures_donor_sbs.empty:
             signatures_donor_sbs = process_mutations(signatures_donor_sbs, mut_type='sbs')
         if indels is not None and not signatures_donor_indels.empty:
             signatures_donor_indels = process_mutations(signatures_donor_indels, mut_type='id')
@@ -560,7 +572,7 @@ def simulate_genomic_profile(tumor_list_f:tuple[str, ...], counts_total_f:pd.Ser
 
         return (genomic_profiles_f.iloc[assigned_ids].reset_index(drop=True), expected_sex)
     
-    def update_sexual_chrom_usage(genomic_profiles_f: pd.DataFrame, exp_genomic_profiles_f: pd.DataFrame, round_genomic_profiles_f: pd.DataFrame, floor_genomic_profiles_f: pd.DataFrame, ceil_genomic_profiles_f: pd.DataFrame, tumor_sex_label_f: pd.DataFrame, sex_ranks_f: pd.DataFrame, X_cols: list[str], Y_cols: list[str]) -> pd.DataFrame:
+    def update_sexual_chrom_usage(genomic_profiles_f: pd.DataFrame, exp_genomic_profiles_f: pd.DataFrame, tumor_sex_label_f: pd.DataFrame, sex_ranks_f: pd.DataFrame, X_cols: list[str], Y_cols: list[str]) -> pd.DataFrame:
         
         """
         Adjust mutation counts per donor so that X/Y usage falls within expected rank intervals.
@@ -579,61 +591,24 @@ def simulate_genomic_profile(tumor_list_f:tuple[str, ...], counts_total_f:pd.Ser
             
             """
             Helper to safely Add (+1) or Subtract (-1) `n_muts` from a specific set of columns.
-            Prioritizes rounding differences, then falls back to weighted probabilistic sampling.
+            Mutations are added following the expected probabilities and removed at random among the existing ones.
             """
             
             if n_muts <= 0: 
                 return
                 
-            current_profile = profiles.loc[idx, cols].copy()
+            current_profile:np.ndarray = profiles.loc[idx, cols].to_numpy(dtype=np.int64)
 
             if sign == 1:  # ADDING mutations
-                # Priority: Bins that were rounded down
-                diff = ceil_genomic_profiles_f.loc[idx, cols] - round_genomic_profiles_f.loc[idx, cols]
-                dist = ceil_genomic_profiles_f.loc[idx, cols] - exp_genomic_profiles_f.loc[idx, cols]
-                
-                # Sort candidates by closest to ceiling
-                candidates = diff[diff == 1].index.tolist()
-                candidates = sorted(candidates, key=lambda c: dist[c])
-                
-                use_cands = candidates[:n_muts]
-                for c in use_cands:
-                    current_profile[c] += 1
-                
-                # Fallback: Sample remaining with replacement, weighted by expected probabilities
-                remaining = n_muts - len(use_cands)
-                if remaining > 0:
-                    weights = exp_genomic_profiles_f.loc[idx, cols].values
-                    p = weights / weights.sum() if weights.sum() > 0 else None
-                    extra_cols = np.random.choice(cols, size=remaining, replace=True, p=p)
-                    for c in extra_cols:
-                        current_profile[c] += 1
+                # Sample the new mutations weighted by the expected probabilities
+                weights:np.ndarray = exp_genomic_profiles_f.loc[idx, cols].to_numpy(dtype=np.float64)
+                p:np.ndarray = weights / weights.sum() if weights.sum() > 0 else np.full(len(cols), 1 / len(cols))
+                current_profile += rng.multinomial(n_muts, p)
 
             else:  # SUBTRACTING mutations (sign == -1)
-                # Priority: Bins that were rounded up AND currently have > 0 mutations
-                diff = round_genomic_profiles_f.loc[idx, cols] - floor_genomic_profiles_f.loc[idx, cols]
-                dist = exp_genomic_profiles_f.loc[idx, cols] - floor_genomic_profiles_f.loc[idx, cols]
-                
-                valid_diff = diff[(diff == 1) & (current_profile > 0)]
-                candidates = valid_diff.index.tolist()
-                candidates = sorted(candidates, key=lambda c: dist[c])
-                
-                use_cands = candidates[:n_muts]
-                for c in use_cands:
-                    current_profile[c] -= 1
-                
-                # Fallback: MUST subtract from bins that currently have > 0 mutations
-                remaining = n_muts - len(use_cands)
-                for _ in range(remaining):
-                    valid_cols = current_profile[current_profile > 0].index
-                    if len(valid_cols) == 0:
-                        break # Failsafe: Should theoretically not happen if total > 0
-                    
-                    # Weight subtraction by current mutation counts (higher counts = more likely to lose one)
-                    weights = current_profile[valid_cols].values
-                    p = weights / weights.sum()
-                    c = np.random.choice(valid_cols, p=p)
-                    current_profile[c] -= 1
+                # Remove mutations at random among the existing ones (higher counts = more likely to lose one)
+                n_muts = min(n_muts, int(current_profile.sum()))
+                current_profile -= rng.multivariate_hypergeometric(current_profile, n_muts)
 
             # Apply changes back to main dataframe
             profiles.loc[idx, cols] = current_profile
@@ -654,6 +629,7 @@ def simulate_genomic_profile(tumor_list_f:tuple[str, ...], counts_total_f:pd.Ser
             else:
                 return row
             
+        rng:np.random.Generator = np.random.default_rng()
         autosomal_cols = [c for c in genomic_profiles_f.columns if c not in X_cols + Y_cols]
         
         sex_ranks_f["parsed_ranks"] = sex_ranks_f["ranks"].apply(parse_ranks_apply)
@@ -720,38 +696,24 @@ def simulate_genomic_profile(tumor_list_f:tuple[str, ...], counts_total_f:pd.Ser
     # Assign sex based on the genomic profile
     raw_genomic_profiles, tumor_sex_label = assign_sex_to_profile(raw_genomic_profiles, latent_profiles_tumors, tumor_list_f, sex_f)
 
-    # Clean the output (normalize the row to sum 100%)
+    # Clean the output (normalize the row to sum 1)
+    raw_genomic_profiles = raw_genomic_profiles.clip(lower=0).astype(np.float64)
     prop_genomic_profiles:pd.DataFrame = raw_genomic_profiles.div(raw_genomic_profiles.sum(axis=1), axis=0)
 
-    # Get numbers instead of percentages
+    # Expected number of mutations per region
     exp_genomic_profiles:pd.DataFrame = prop_genomic_profiles.multiply(counts_total_f, axis=0)
-    round_genomic_profiles:pd.DataFrame = np.round(exp_genomic_profiles).astype(int)
-    floor_genomic_profiles:pd.DataFrame = np.floor(exp_genomic_profiles).astype(int)
-    ceil_genomic_profiles:pd.DataFrame = np.ceil(exp_genomic_profiles).astype(int)
 
-    # Check that the each profile sums exactly the total number of mutations
-    genomic_profiles:pd.DataFrame = round_genomic_profiles.copy()
-    for idx, total in enumerate(counts_total_f):
-        current:int = int(round_genomic_profiles.iloc[idx].sum())
-        missing:int = int(total - current)
-        if missing > 0:
-            dif_genomic_profiles:pd.Series = ceil_genomic_profiles.iloc[idx] - round_genomic_profiles.iloc[idx]
-            dif_to_half :pd.Series= ceil_genomic_profiles.iloc[idx] - exp_genomic_profiles.iloc[idx]
-            sign:int = 1
-        elif missing < 0:
-            dif_genomic_profiles:pd.Series = round_genomic_profiles.iloc[idx] - floor_genomic_profiles.iloc[idx]
-            dif_to_half:pd.Series = exp_genomic_profiles.iloc[idx] - floor_genomic_profiles.iloc[idx]
-            sign:int = -1
-        else:
-            continue
-        candidate_cols:pd.Index = dif_genomic_profiles[dif_genomic_profiles == 1].index
-        selected_cols:pd.Index = dif_to_half.loc[candidate_cols].sample(frac=1).nsmallest(abs(missing)).index
-        genomic_profiles.loc[genomic_profiles.index[idx], selected_cols] += sign
+    # Get numbers instead of percentages
+    ## The DAE returns the expected (smooth) profile of each donor. Sampling the mutations from it,
+    ## instead of rounding it, restores the donor-to-donor variability of the real profiles
+    rng:np.random.Generator = np.random.default_rng()
+    genomic_profiles:pd.DataFrame = pd.DataFrame(
+        np.stack([rng.multinomial(int(total), prop) for total, prop in zip(counts_total_f, prop_genomic_profiles.to_numpy())]),
+        index=prop_genomic_profiles.index, columns=prop_genomic_profiles.columns)
     
     # Update sexual chromosomes usage
     tumor_sex_df:pd.DataFrame = pd.read_csv('/oncoGAN/trained_models/xy_usage_ranks.txt', sep='\t')
-    genomic_profiles = update_sexual_chrom_usage(genomic_profiles, exp_genomic_profiles, round_genomic_profiles, floor_genomic_profiles, ceil_genomic_profiles,
-                                                 tumor_sex_label, tumor_sex_df, X_cols, Y_cols)
+    genomic_profiles = update_sexual_chrom_usage(genomic_profiles, exp_genomic_profiles, tumor_sex_label, tumor_sex_df, X_cols, Y_cols)
     
     return genomic_profiles
 
@@ -800,12 +762,8 @@ def simulate_mut_vafs(tumor_list_f:tuple[str, ...], vaf_ranks_list:tuple[str, ..
         Convert the VAF rank to a float value
         """
 
-        final_vaf_list:list = []
-        for vaf in case_mut_vafs_f:
-            vaf:str = re.sub(r'[\[\)\]]', '', vaf)
-            start:float = float(vaf.split(',')[0])
-            end:float = float(vaf.split(',')[1])
-            final_vaf_list.append(round(random.uniform(start, end), 2))
+        vaf_ranges:np.ndarray = np.array([re.sub(r'[\[\)\]]', '', vaf).split(',') for vaf in case_mut_vafs_f], dtype=float).reshape(-1, 2)
+        final_vaf_list:list = np.round(np.random.uniform(vaf_ranges[:,0], vaf_ranges[:,1]), 2).tolist()
 
         return(final_vaf_list)
 
@@ -874,20 +832,18 @@ def process_chunk(chunk_data:tuple[pd.DataFrame, np.ndarray, np.ndarray], refGen
                 ref1,ref2 = ref_f.split('|')
                 context_length:int = int(context_f.split(':')[-1])
                 size:int|None = len(ref1)-int(context_length)
-                nt_options1_1:list[str] = [nt for nt in nucleotides if nt != ref1[-(context_length+1)]]
-                nt_options1_2:list[str] = [nt for nt in nucleotides if nt != ref1[context_length]]
-                nt_options2_1:list[str] = [nt for nt in nucleotides if nt != ref2[-(context_length+1)]]
-                nt_options2_2:list[str] = [nt for nt in nucleotides if nt != ref2[context_length]]
-                pattern1:list[str] = [f"{n1}{ref1}{n2}" for n1, n2 in itertools.product(nt_options1_1, nt_options1_2)]
-                pattern2:list[str] = [f"{n1}{ref2}{n2}" for n1, n2 in itertools.product(nt_options2_1, nt_options2_2)]
-                pattern:list[str] = pattern1+pattern2
+                nt_options1_1:str = ''.join([nt for nt in nucleotides if nt != ref1[-(context_length+1)]])
+                nt_options1_2:str = ''.join([nt for nt in nucleotides if nt != ref1[context_length]])
+                nt_options2_1:str = ''.join([nt for nt in nucleotides if nt != ref2[-(context_length+1)]])
+                nt_options2_2:str = ''.join([nt for nt in nucleotides if nt != ref2[context_length]])
+                pattern:list[str] = [f"[{nt_options1_1}]{ref1}[{nt_options1_2}]", f"[{nt_options2_1}]{ref2}[{nt_options2_2}]"]
             else:
                 if ref_f != "":
-                    nt_options:list[str] = [nt for nt in nucleotides if nt != ref_f[0]]
+                    nt_options:str = ''.join([nt for nt in nucleotides if nt != ref_f[0]])
                 else:
-                    nt_options:list[str] = [nt for nt in nucleotides if nt != alt_f[0]]
-                # Create all combinations: N1 + ref + N2
-                pattern:list[str] = [f"{n1}{ref_f}{n2}" for n1, n2 in itertools.product(nt_options, repeat=2)]
+                    nt_options:str = ''.join([nt for nt in nucleotides if nt != alt_f[0]])
+                # All combinations: N1 + ref + N2
+                pattern:list[str] = [f"[{nt_options}]{ref_f}[{nt_options}]"]
                 size:int|None = None
 
             return ("|".join(pattern), size)
@@ -926,21 +882,22 @@ def process_chunk(chunk_data:tuple[pd.DataFrame, np.ndarray, np.ndarray], refGen
             else:
                 return ([], None, None)
 
+        class mutation_row_info(NamedTuple):
+            signature:str
+            contexts:str
+            ref:str
+            alt:str
+            chrom:str|None
+            pos:int|None
+            updated_ref:str|None
+            updated_alt:str|None
+
         def update_mutations(mut_i, position_i:int, ctx_indexes_i:list, indel_patterns_i:list|None, m_size_i:int|None) -> tuple[int|None, str|None, str|None]:
 
             """
             Function to update the mutation position, ref and alt based on the found context
             """
 
-            class mutation_row_info(NamedTuple):
-                signature:str
-                contexts:str
-                ref:str
-                alt:str
-                chrom:str|None
-                pos:int|None
-                updated_ref:str|None
-                updated_alt:str|None
             mut_i:mutation_row_info
 
             if not ctx_indexes_i:
@@ -1016,7 +973,7 @@ def process_chunk(chunk_data:tuple[pd.DataFrame, np.ndarray, np.ndarray], refGen
         
         return updated_signatures
     
-    fasta = Fasta(refGenome)
+    fasta = Fasta(refGenome, sequence_always_upper=True)
     
     # Unpack the chunked data
     donor_df_chunk_f, chrom_chunk_f, pos_chunk_f = chunk_data
@@ -1087,7 +1044,7 @@ def assign_genomic_positions(signatures_f:pd.DataFrame, genomic_pattern_f:pd.Ser
         chromosome_decode:np.array  = np.array(['1','2','3','4','5','6','7','8','9','10','11','12','13','14','15','16','17','18','19','20','21','22','X','Y'])
         position_decode:np.array  = np.array([0,249250621,492449994,690472424,881626700,1062541960,1233657027,1392795690,1539159712,1680373143,1815907890,1950914406,2084766301,2199936179,2307285719,2409817111,2500171864,2581367074,2659444322,2718573305,2781598825,2829728720,2881033286,3036303846])
         
-        position_encode:np.array  = np.digitize(positions_f, position_decode, right=True)
+        position_encode:np.array  = np.digitize(positions_f, position_decode, right=False)
         
         map_positions:np.ndarray = positions_f - np.take(position_decode, position_encode-1)
         map_chromosomes:np.ndarray = np.take(chromosome_decode, position_encode-1)
@@ -1116,7 +1073,7 @@ def assign_genomic_positions(signatures_f:pd.DataFrame, genomic_pattern_f:pd.Ser
         missing_indices:pd.Index = donor_df[mask].index
 
         # Sample positions only for missing rows
-        positions:np.ndarray = np.concatenate([rng.integers(low=lo, high=hi, size=1) for lo, hi in position_ranges_expanded[mask]])
+        positions:np.ndarray = rng.integers(low=position_ranges_expanded[mask.to_numpy(), 0], high=position_ranges_expanded[mask.to_numpy(), 1])
         asgn_chromosomes, asgn_positions = assign_chromosome(positions)
         
         # Prepare multiprocessing
@@ -1170,7 +1127,7 @@ def pd2vcf(muts_f:pd.DataFrame, driver_muts_f:pd.DataFrame, vafs_f:list[float], 
             elif 'ID' in row.signature:
                 tmp_info = f"{tmp_info};IDCTX={row.contexts}"
 
-            if len(row.updated_ref) != 1 and len(row.updated_alt) != 1 and 'Del:M' not in row.contexts:
+            if 'ID' in row.signature and len(row.updated_ref) != 1 and len(row.updated_alt) != 1 and 'Del:M' not in row.contexts:
                 tmp_info = f"{tmp_info};HPR={row.updated_ref[1:]}"
             elif 'Del:M' in row.contexts:
                 tmp_info = f"{tmp_info};MHR={row.updated_ref[1:]}"
@@ -1220,11 +1177,11 @@ def pd2vcf(muts_f:pd.DataFrame, driver_muts_f:pd.DataFrame, vafs_f:list[float], 
 
     # Filter out some random and very infrequent DNP, TNP and repeated SNPs
     vcf['keep'] = abs(vcf['POS'].diff()) > 2
-    vcf = vcf[vcf['keep'].shift(-1, fill_value=False)]
+    vcf = vcf[vcf['keep'].shift(-1, fill_value=True)]
     vcf = vcf.drop(columns=['keep']).reset_index(drop=True)
 
     # Create a unique ID for each mutation
-    vcf['INFO'] = vcf.apply(lambda row: f"MUTID={row.name};{row.INFO}", axis=1)
+    vcf['INFO'] = 'MUTID=' + vcf.index.astype(str) + ';' + vcf['INFO']
 
     return(vcf)
 
@@ -1251,7 +1208,7 @@ def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:
                 cna_config:dict = json.load(f)
             
             # Update base CNA configuration
-            cna_config['SimParams']['Seed'] = round(time())
+            cna_config['SimParams']['Seed'] = random.randint(0, 2**31 - 1)
             cna_config['SimParams']['Assembly'] = 'hg19' if hg19 else 'hg38'
             cna_config['SimParams']['AutosomesOnly'] = False
             cna_config['SimParams']['Sex'] = 'Male' if sex == 'M' else 'Female'
@@ -1282,34 +1239,43 @@ def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:
     
     return (cna, sv)
 
-def update_vafs_cna(refGenome:str, vcf_f:pd.DataFrame, events:pd.DataFrame, nit_f:float) -> tuple[pd.DataFrame, pd.DataFrame]:
+def update_vafs_cna(vcf_f:pd.DataFrame, events:pd.DataFrame, nit_f:float, sex_f:str, hg19:bool) -> tuple[pd.DataFrame, pd.DataFrame]:
 
     """
     Function to compute VAF regarding CNA events
     """
 
-    ref_segments = TumorGenome(f"{refGenome}.fai")
+    # The chromosome sizes must be the same ones used to simulate the CNAs
+    ref_segments = TumorGenome(f"/oncoGAN/models/simcha/data/{'hg19' if hg19 else 'hg38'}/chromosomes.tsv", sex_f)
 
     # History definition
-    history:list[tuple[str, int]] = [('cna', idx) for idx in events.index]
-    for mut in vcf_f.itertuples():
-        his_idx:int = random.randint(0, len(history))
-        history.insert(his_idx, ('mutation', mut.Index))
+    ## Mutations are randomly distributed along the CNA events, which keep their order
+    n_events:int = events.shape[0] + vcf_f.shape[0]
+    cna_times:set = set(random.sample(range(n_events), events.shape[0]))
+    cna_order = iter(events.index)
+    mut_order = iter(random.sample(vcf_f.index.tolist(), vcf_f.shape[0]))
+    history:list[tuple[str, int]] = [('cna', next(cna_order)) if time_i in cna_times else ('mutation', next(mut_order)) for time_i in range(n_events)]
     history_df:pd.DataFrame = pd.DataFrame(history, columns=['event', 'event_id']).reset_index(names="event_time")
 
     # Process history
+    mut_positions:dict = vcf_f[['#CHROM', 'POS']].to_dict('index')
     for his_type, his_id in history:
         if his_type == 'mutation':
-            ref_segments.assign_mutation(his_id, vcf_f.loc[his_id])
+            ref_segments.assign_mutation(his_id, mut_positions[his_id])
         elif his_type == 'cna':
             ref_segments.apply_cna(events.loc[his_id])
     
+    # Group the final segments by chromosome
+    segments_by_chrom:dict = {}
+    for seg in ref_segments.segments_dict.values():
+        segments_by_chrom.setdefault(seg.chrom, []).append(seg)
+
     # Update VCF with new CNA driven VAFs #TODO - Ignore SVs that do not affect CN status
     new_info_column:list[str] = []
     nit_perc:float = 1.0 - nit_f
     initial_vaf:list[float] = np.random.normal(loc=0.9, scale=0.15, size=vcf_f.shape[0]).tolist()
     for mut in vcf_f.itertuples():
-        chrom:str = str(mut._1)
+        chrom:str = norm_chr(mut._1)
         pos:int = int(mut.POS)
         info_str:str = mut.INFO
         
@@ -1318,7 +1284,7 @@ def update_vafs_cna(refGenome:str, vcf_f:pd.DataFrame, events:pd.DataFrame, nit_
         cna_ids:list[int] = []
         alleles:list[str] = []
         # Calculate cn_total and cn_mut directly from the final graph state
-        for seg in ref_segments.segments_dict.values():
+        for seg in segments_by_chrom.get(chrom, []):
             # Count segments that cover the mutation - Total Copy Number
             if seg.contains(chrom, pos):
                 cn_total += 1
@@ -1524,7 +1490,7 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
 
     # Assemble one donor at a time
     for idx, case_tumor in tqdm(enumerate(counts_tumor_tag), desc = "Donors"):
-        output:str = f"{outDir}/{tumor}_{prefix_list[idx]}"
+        output:str = f"{outDir}/{tumor if tumor is not None else case_tumor}_{prefix_list[idx]}"
         
         if simulateMuts:
             case_signatures:pd.DataFrame = signatures[idx].reset_index(drop=True)
@@ -1548,7 +1514,7 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
 
             if simulateMuts:
                 case_nit:float = nit_list[idx]
-                case_vcf, case_event_history = update_vafs_cna(refGenome, case_vcf, case_sv, case_nit)
+                case_vcf, case_event_history = update_vafs_cna(case_vcf, case_sv, case_nit, sex[idx], hg19)
         
         # Write the outputs
         if simulateMuts and simulateCNA_SV:
@@ -1583,7 +1549,7 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
                 out.write('##INFO=<ID=IDCTX,Number=A,Type=String,Description="Indel context">\n')
                 out.write('##INFO=<ID=HPR,Number=A,Type=String,Description="Homopolymer reference">\n')
                 out.write('##INFO=<ID=MHR,Number=A,Type=String,Description="Microhomology reference">\n')
-            case_vcf.to_csv(f"{output}.vcf", sep="\t", index=False)
+            case_vcf.to_csv(f"{output}.vcf", sep="\t", index=False, mode = "a")
         elif not simulateMuts and simulateCNA_SV:
             case_cna.to_csv(f"{output}_cna.tsv", sep="\t", index=False)
             case_sv.to_csv(f"{output}_sv.tsv", sep="\t", index=False)
