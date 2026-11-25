@@ -12,7 +12,8 @@ args <- parser$parse_args()
 
 # Open CNA results
 tb <- read.delim(args$cna) %>% 
-  dplyr::mutate(chrom = sub("^chr", "", chrom),
+  dplyr::mutate(clone = if ("clone" %in% names(.)) clone else "C0",
+                chrom = sub("^chr", "", chrom),
                 chrom = factor(chrom,
                                levels = c(1:22, "X", "Y")))
 
@@ -47,6 +48,7 @@ gg_tb <- tb %>%
 
 # Extract variables
 tumor <- tb$tumor[1]
+n_clones <- length(unique(tb$clone))
 sample_id <- tb$sample_id[1]
 y_breaks <- pretty(c(0, max(gg_tb$cn)), bounds = FALSE)
 
@@ -65,10 +67,11 @@ gg_cnas <- gg_tb %>%
                linetype = "dashed", linewidth = 0.2,
                color = "darkgrey") +
   ## Chrom names
-  geom_text(data = pad_tb,
+  geom_text(data = pad_tb %>% 
+              dplyr::mutate(label_y = rep(c(max(y_breaks), max(y_breaks)+0.4),
+                                          length.out = nrow(pad_tb))),
             aes(x = chr_cumstart+(chr_cumend-chr_cumstart)/2,
-                y = rep(c(max(y_breaks), max(y_breaks)+0.4),
-                        length.out = nrow(pad_tb)),
+                y = label_y,
                 label = chrom),
             size = 2,
             color = "#00000090") +
@@ -88,6 +91,8 @@ gg_cnas <- gg_tb %>%
                      breaks = y_breaks) +
   ## Other aesthetic options
   scale_color_manual(values = c("#4f9b8f", "#e8a66c")) +
+  ## One panel per clone
+  facet_wrap(~clone, ncol = 1, strip.position = "left") +
   labs(title = paste(tumor, sample_id, sep = " - "),
        x = "Genome",
        y = "CNA",
@@ -105,4 +110,4 @@ gg_cnas <- gg_tb %>%
 
 ggsave(args$output,
        plot = gg_cnas,
-       width = 7, height = 3.5, dpi = 1000)
+       width = 7, height = 1 + 2.5*n_clones, dpi = 1000)
