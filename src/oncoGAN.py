@@ -30,6 +30,7 @@ from cna_annotation import TumorGenome, norm_chr
 VERSION = "1.0.0"
 
 default_tumors:list[str] = ["Biliary-AdenoCA","Bladder-TCC","Bone-Leiomyo","Bone-Osteosarc","Breast-AdenoCa","Cervix-SCC","CNS-GBM","CNS-Medullo","CNS-Oligo","CNS-PiloAstro","ColoRect-AdenoCA","Eso-AdenoCa","Head-SCC","Kidney-ChRCC","Kidney-RCC","Liver-HCC","Lung-AdenoCA","Lung-SCC","Lymph-BNHL","Lymph-CLL","Myeloid-MPN","Ovary-AdenoCA","Panc-AdenoCA","Panc-Endocrine","Prost-AdenoCA","Skin-Melanoma","Stomach-AdenoCA","Thy-AdenoCA","Uterus-AdenoCA"]
+long_indel_cols:list[str] = ["medium_ins", "big_ins", "medium_del", "big_del"]
 default_cna_tumors:dict[str, list[str]] = {
     "Biliary-AdenoCA": ["main"], 
     "Bladder-TCC": ["BLCA"],
@@ -89,6 +90,9 @@ def validate_template(template:str, default_tumors:list[str]) -> pd.DataFrame:
     # Convert signature values to integers
     cols_to_int:pd.Index = df.columns.difference(["ID", "Tumor", "NinT"])
     df[cols_to_int] = (df[cols_to_int].apply(pd.to_numeric, errors="coerce").fillna(0).astype(int))
+
+    # Long indels are simulated by the 5+ classes of the ID signatures, so medium/big indel columns from old templates are ignored
+    df = df.drop(columns=long_indel_cols, errors='ignore')
 
     return df
 
@@ -261,6 +265,9 @@ def simulate_counts(tumor_f:str, nCases_f:int) -> pd.DataFrame:
 
     counts = counts.sample(n=nCases_f).reset_index(drop=True)
 
+    # Long indels are already simulated by the 5+ classes of the ID signatures, so the medium/big indel counts are not used (they will be removed from the next model)
+    counts = counts.drop(columns=long_indel_cols, errors='ignore')
+
     return counts
 
 def simulate_sex(tumor_list_f:tuple[str, ...]) -> list[str]:
@@ -310,7 +317,11 @@ def simulate_signatures(counts_f:pd.DataFrame) -> dict:
         size, indel_type, base, context_length = context.split(':')
         size:int = int(size)
         context_length:int = int(context_length)
-        if int(size) == 1:
+        if size == 5:
+            # 5+ classes: indel lengths sampled from the real indels of the same class. The sequence is taken from the reference genome when assigning the position
+            lengths, weights = indel_5plus_lengths[context]
+            ref_list = [str(length) for length in random.choices(lengths, weights=weights, k=5)]
+        elif size == 1:
             # Cosmic references are C and T nucleotides, but real mutations can also be the complementary nucleotides
             if base == 'C':
                 repeat_base:str = random.choice(['C', 'G'])
@@ -338,20 +349,17 @@ def simulate_signatures(counts_f:pd.DataFrame) -> dict:
         elif base == 'M': 
             for _ in range(5):
                 repeat_base:str = ''
-                # 5+ classes: deletions of 5-9 bases, and microhomologies of 5+ bases need deletions of at least 6 bases
-                range_len:int = int(size) if int(size) < 5 else random.randint(5 if context_length < 5 else 6, 9)
-                context_length_updated:int = context_length if context_length < 5 else random.randint(5, range_len-1)
-                for _ in range(range_len):
+                for _ in range(size):
                     if len(repeat_base) == 0:
                         repeat_base +=  random.choice(['A', 'C', 'G', 'T'])
                     else:
                         repeat_base +=  random.choice([nt for nt in ['A', 'C', 'G', 'T'] if nt != repeat_base[-1]])
 
-                ref1:str = repeat_base+repeat_base[:context_length_updated]
-                ref2:str = repeat_base[-context_length_updated:]+repeat_base
+                ref1:str = repeat_base+repeat_base[:context_length]
+                ref2:str = repeat_base[-context_length:]+repeat_base
                 ref_list.append(f"{ref1}|{ref2}")
                 # The alternative allele is not used for microhomologies, so it keeps the microhomology length
-                alt_list.append(str(context_length_updated))
+                alt_list.append(str(context_length))
         
         ref:str = ','.join(ref_list)
         alt:str = ','.join(alt_list)
@@ -423,6 +431,10 @@ def simulate_signatures(counts_f:pd.DataFrame) -> dict:
             
         return mut_df_processed[['signature', 'contexts', 'ref', 'alt']]
     
+    # Length distribution of the real indels of the 5+ classes (context -> lengths, counts)
+    lengths_df:pd.DataFrame = pd.read_csv('/oncoGAN/trained_models/indel_5plus_lengths.tsv', sep='\t')
+    indel_5plus_lengths:dict = {context: (group['length'].tolist(), group['count'].tolist()) for context, group in lengths_df.groupby('context')}
+
     # Count how many donors present each signature
     signatures2sim:pd.Series = (counts_f != 0).sum()
 
@@ -454,10 +466,6 @@ def simulate_signatures(counts_f:pd.DataFrame) -> dict:
         signatures_donor_indels:pd.DataFrame = pd.DataFrame()
         donor_dnp:pd.DataFrame = pd.DataFrame()
         donor_tnp:pd.DataFrame = pd.DataFrame()
-        donor_medium_ins:pd.DataFrame = pd.DataFrame()
-        donor_big_ins:pd.DataFrame = pd.DataFrame()
-        donor_medium_del:pd.DataFrame = pd.DataFrame()
-        donor_big_del:pd.DataFrame = pd.DataFrame()
         for signature, count in row_features.items():
             ## Find the signature where the difference between 'total' and this donor's total number of mutations is minimized
             if signature.startswith("SBS") and sbs is not None:
@@ -493,41 +501,13 @@ def simulate_signatures(counts_f:pd.DataFrame) -> dict:
                     tnp_alt:str = random.choice([f"{n1}{n2}{n3}" for n1, n2, n3 in itertools.product(n1_alt_list, n2_alt_list, n3_alt_list)])
                     tnp_list.append({'signature':'TNP', 'contexts':'TNP', 'ref':tnp_ref, 'alt':tnp_alt})
                 donor_tnp = pd.DataFrame(tnp_list)
-            elif signature == 'medium_ins':
-                medium_ins_list:list[dict] = []
-                while len(medium_ins_list) != count:
-                    medium_ins_ref:str = random.choice(nucleotides)
-                    medium_ins_alt:str = ''.join(random.choices(nucleotides, k=random.randint(6,10)))
-                    medium_ins_list.append({'signature':'medium_ins', 'contexts':'medium_ins', 'ref':medium_ins_ref, 'alt':medium_ins_alt})
-                donor_medium_ins = pd.DataFrame(medium_ins_list)
-            elif signature == 'big_ins':
-                big_ins_list:list[dict] = []
-                while len(big_ins_list) != count:
-                    big_ins_ref:str = random.choice(nucleotides)
-                    big_ins_alt:str = ''.join(random.choices(nucleotides, k=random.randint(11,25)))
-                    big_ins_list.append({'signature':'big_ins', 'contexts':'big_ins', 'ref':big_ins_ref, 'alt':big_ins_alt})
-                donor_big_ins = pd.DataFrame(big_ins_list)
-            elif signature == 'medium_del':
-                medium_del_list:list[dict] = []
-                while len(medium_del_list) != count:
-                    medium_del_ref:int = random.randint(6,10)
-                    medium_del_alt:str = random.choice(nucleotides)
-                    medium_del_list.append({'signature':'medium_del', 'contexts':'medium_del', 'ref':medium_del_ref, 'alt':medium_del_alt})
-                donor_medium_del = pd.DataFrame(medium_del_list)
-            elif signature == 'big_del':
-                big_del_list:list[dict] = []
-                while len(big_del_list) != count:
-                    big_del_ref:int = random.randint(11,25)
-                    big_del_alt:str = random.choice(nucleotides)
-                    big_del_list.append({'signature':'big_del', 'contexts':'big_del', 'ref':big_del_ref, 'alt':big_del_alt})
-                donor_big_del = pd.DataFrame(big_del_list)
-        
+
         if sbs is not None and not signatures_donor_sbs.empty:
             signatures_donor_sbs = process_mutations(signatures_donor_sbs, mut_type='sbs')
         if indels is not None and not signatures_donor_indels.empty:
             signatures_donor_indels = process_mutations(signatures_donor_indels, mut_type='id')
 
-        signatures_dict[donor_id] = pd.concat([signatures_donor_sbs, signatures_donor_indels, donor_dnp, donor_tnp, donor_medium_ins, donor_big_ins, donor_medium_del, donor_big_del], ignore_index=True)
+        signatures_dict[donor_id] = pd.concat([signatures_donor_sbs, signatures_donor_indels, donor_dnp, donor_tnp], ignore_index=True)
 
     return signatures_dict
 
@@ -840,7 +820,7 @@ def process_chunk(chunk_data:tuple[pd.DataFrame, np.ndarray, np.ndarray], refGen
             # Exclude the first base from N
             if ':M:' in context_f:
                 ref1,ref2 = ref_f.split('|')
-                context_length:int = int(alt_f) # Microhomology length (it can be longer than 5 in 5+ classes)
+                context_length:int = int(alt_f) # Microhomology length
                 size:int|None = len(ref1)-int(context_length)
                 nt_options1_1:str = ''.join([nt for nt in nucleotides if nt != ref1[-(context_length+1)]])
                 nt_options1_2:str = ''.join([nt for nt in nucleotides if nt != ref1[context_length]])
@@ -858,6 +838,70 @@ def process_chunk(chunk_data:tuple[pd.DataFrame, np.ndarray, np.ndarray], refGen
 
             return ("|".join(pattern), size)
 
+        def find_long_indel(context_f:str, length:int, sequence_f:str) -> tuple[int, str, str]|None:
+
+            """
+            Function to place an indel of the 5+ classes (5 or more bases) in the sequence. The deleted or repeated sequence is taken from the reference genome, so long indels can be placed too.
+            Returns the index of the first (anchor) base, and the reference and alternative alleles
+            """
+
+            def count_copies(unit:str, start:int) -> int:
+
+                """
+                Function to count how many consecutive copies of the unit there are from the start position
+                """
+
+                n:int = 0
+                while sequence_f[start + n*len(unit):start + (n+1)*len(unit)] == unit:
+                    n += 1
+                return n
+
+            _, indel_type, base, context_length = context_f.split(':')
+            context_length:int = int(context_length) # Repeats or microhomology length, where 5 means 5 or more
+
+            # Look for candidate positions (first base is the anchor and \1 the deleted or repeated sequence)
+            if base == 'M':
+                regex:str = rf"(?=[ACGT]([ACGT]{{{context_length}}})[ACGT]{{{length-context_length}}}\1)"
+            elif indel_type == 'Del':
+                regex:str = rf"(?=[ACGT]([ACGT]{{{length}}})\1{{{context_length}}})"
+            elif context_length > 0:
+                regex:str = rf"(?=[ACGT]([ACGT]{{{length}}})\1{{{context_length-1}}})"
+            else:
+                regex:str = rf"(?=[ACGT]{{{length+1}}})"
+            anchors:list[int] = [m.start() for m in re.finditer(regex, sequence_f)]
+
+            # Check the exact class of the candidates in random order
+            for anchor in random.sample(anchors, len(anchors)):
+                start:int = anchor + 1
+                ref_base:str = sequence_f[anchor]
+                if indel_type == 'Del':
+                    unit:str = sequence_f[start:start+length]
+                    copies:int = count_copies(unit, start+length)
+                    microhomology:int = 0
+                    while microhomology < length and sequence_f[start+length+microhomology:start+length+microhomology+1] == unit[microhomology]:
+                        microhomology += 1
+                    in_sequence:bool = start + length*(copies+2) <= len(sequence_f)
+                else:
+                    unit:str = sequence_f[start:start+length] if context_length > 0 else ''.join(random.choices(['A', 'C', 'G', 'T'], k=length))
+                    copies:int = count_copies(unit, start)
+                    microhomology:int = 0
+                    in_sequence:bool = start + length*(copies+1) <= len(sequence_f)
+
+                # The indel must be left aligned (it can't be moved to the left) and all the repeats inside the sequence
+                if ref_base == unit[-1] or not in_sequence:
+                    continue
+
+                # Repeats (R) or microhomology (M) must match the class
+                if base == 'R' and (copies == context_length or (context_length == 5 and copies >= 5)) and (copies > 0 or microhomology == 0):
+                    if indel_type == 'Del':
+                        return (anchor, ref_base + unit*(copies+1), ref_base + unit*copies)
+                    else:
+                        return (anchor, ref_base + unit*copies, ref_base + unit*(copies+1))
+                elif base == 'M' and copies == 0 and (microhomology == context_length or (context_length == 5 and microhomology >= 5)):
+                    return (anchor, ref_base + unit, ref_base)
+
+            return None
+
         def find_context_in_sequence(signature_i:str, context_i:str, ref_i:str, alt_i:str, sequence_i:str) -> tuple[list[int], list[str]|None, int|None]:
 
             """
@@ -867,6 +911,14 @@ def process_chunk(chunk_data:tuple[pd.DataFrame, np.ndarray, np.ndarray], refGen
             if signature_i.startswith("SBS"):
                 indexes:list[int] = [m.start() for m in re.finditer(context_i, sequence_i)]
                 return (indexes, None, None)
+
+            elif signature_i.startswith("ID") and context_i.startswith("5:"):
+                # The ref column contains the candidate indel lengths
+                for length in ref_i.split(","):
+                    long_indel:tuple[int, str, str]|None = find_long_indel(context_i, int(length), sequence_i)
+                    if long_indel is not None:
+                        return ([long_indel[0]], [long_indel[1:]], None)
+                return ([], [], None)
 
             elif signature_i.startswith("ID"):
                 refs:list[str] = ref_i.split(",")
@@ -880,14 +932,9 @@ def process_chunk(chunk_data:tuple[pd.DataFrame, np.ndarray, np.ndarray], refGen
                         return (indexes, patterns, real_size)
                 return ([], [], None)
 
-            elif signature_i in ("DNP", "TNP", "medium_ins", "big_ins"):
+            elif signature_i in ("DNP", "TNP"):
                 indexes:list[int] = [m.start() for m in re.finditer(ref_i, sequence_i)]
                 return (indexes, None, None)
-
-            elif signature_i in ("medium_del", "big_del"):
-                indexes:list[int] = [m.start() for m in re.finditer(alt_i, sequence_i)]
-                patterns:list[str] = [sequence_i[i:i+int(ref_i)+1] for i in indexes]
-                return (indexes, patterns, None)
 
             else:
                 return ([], None, None)
@@ -915,8 +962,13 @@ def process_chunk(chunk_data:tuple[pd.DataFrame, np.ndarray, np.ndarray], refGen
 
             index_choice:int = random.randrange(len(ctx_indexes_i))
 
+            # INDELs of 5 or more bases (already in VCF format)
+            if mut_i.contexts.startswith('5:') and indel_patterns_i is not None:
+                m_pos:int = position_i + ctx_indexes_i[index_choice] + 1
+                ref, alt = indel_patterns_i[index_choice]
+
             # Microhomology INDELs
-            if ':M:' in mut_i.contexts and indel_patterns_i is not None and m_size_i is not None:
+            elif ':M:' in mut_i.contexts and indel_patterns_i is not None and m_size_i is not None:
                 m_ref:str = indel_patterns_i[index_choice]
 
                 m_option:int = int(not (mut_i.ref.split('|')[0] in m_ref))
@@ -953,18 +1005,6 @@ def process_chunk(chunk_data:tuple[pd.DataFrame, np.ndarray, np.ndarray], refGen
             elif mut_i.signature in ('DNP', 'TNP'):
                 m_pos:int = position_i + ctx_indexes_i[index_choice] + 1
                 ref:str = mut_i.ref
-                alt:str = mut_i.alt
-            
-            # Medium and big insertions
-            elif mut_i.signature in ('medium_ins', 'big_ins'):
-                m_pos:int = position_i + ctx_indexes_i[index_choice] + 1
-                ref:str = mut_i.ref
-                alt:str = ref + mut_i.alt
-            
-            # Medium and big deletions
-            elif mut_i.signature in ('medium_del', 'big_del') and indel_patterns_i is not None:
-                m_pos:int = position_i + ctx_indexes_i[index_choice] + 1
-                ref:str = indel_patterns_i[index_choice]
                 alt:str = mut_i.alt
 
             else:
@@ -1534,7 +1574,7 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
                 out.write('##INFO=<ID=AF,Number=A,Type=Float,Description="Allele Frequency">\n')
                 out.write('##INFO=<ID=TA,Number=A,Type=Integer,Description="Total number of alleles in which the mutation can appear">\n')
                 out.write('##INFO=<ID=AL,Number=.,Type=String,Description="Alleles carrying the mutation. H1 and H2 are the parental haplotypes, and each _dup<event_id> suffix is a copy made by that event in the _sv.tsv file">\n')
-                out.write('##INFO=<ID=MS,Number=A,Type=String,Description="Mutation type or mutational signature assigned to each mutation. Available options are: SBS (single base substitution signature), DNP (dinucleotide polymorphism), TNP (trinucleotide polymorphism), ID (indel signature), driver_* (driver mutation sampled from real donors), medium_ins/del (>5 indel size <=10), big_ins/del (>10 indel size <=25)">\n')
+                out.write('##INFO=<ID=MS,Number=A,Type=String,Description="Mutation type or mutational signature assigned to each mutation. Available options are: SBS (single base substitution signature), DNP (dinucleotide polymorphism), TNP (trinucleotide polymorphism), ID (indel signature) and driver_* (driver mutation sampled from real donors)">\n')
                 out.write('##INFO=<ID=SBSCTX,Number=A,Type=String,Description="SBS96 context">\n')
                 out.write('##INFO=<ID=IDCTX,Number=A,Type=String,Description="Indel context">\n')
                 out.write('##INFO=<ID=HPR,Number=A,Type=String,Description="Homopolymer reference">\n')
@@ -1553,7 +1593,7 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
                 out.write(f"##purity={1 - nit_list[idx]:.2f}\n")
                 out.write('##INFO=<ID=MUTID,Number=A,Type=Integer,Description="Mutation ID">\n')
                 out.write('##INFO=<ID=AF,Number=A,Type=Float,Description="Allele Frequency">\n')
-                out.write('##INFO=<ID=MS,Number=A,Type=String,Description="Mutation type or mutational signature assigned to each mutation. Available options are: SBS (single base substitution signature), DNP (dinucleotide polymorphism), TNP (trinucleotide polymorphism), ID (indel signature), driver_* (driver mutation sampled from real donors), medium_ins/del (>5 indel size <=10), big_ins/del (>10 indel size <=25)">\n')
+                out.write('##INFO=<ID=MS,Number=A,Type=String,Description="Mutation type or mutational signature assigned to each mutation. Available options are: SBS (single base substitution signature), DNP (dinucleotide polymorphism), TNP (trinucleotide polymorphism), ID (indel signature) and driver_* (driver mutation sampled from real donors)">\n')
                 out.write('##INFO=<ID=SBSCTX,Number=A,Type=String,Description="SBS96 context">\n')
                 out.write('##INFO=<ID=IDCTX,Number=A,Type=String,Description="Indel context">\n')
                 out.write('##INFO=<ID=HPR,Number=A,Type=String,Description="Homopolymer reference">\n')
