@@ -131,12 +131,19 @@ def hg19tohg38(vcf:pd.DataFrame) -> pd.DataFrame:
         pos:int = int(row[2])
         try:
             liftOver_result:tuple[str,int,str] = converter[chrom][pos][0]
-            vcf_f.at[row.Index, '#CHROM'] = liftOver_result[0]
-            vcf_f.at[row.Index, 'POS'] = liftOver_result[1]
+            # Mutations in regions inverted between assemblies (their alleles would change) or in alternative contigs are removed
+            if liftOver_result[2] == '-' or '_' in liftOver_result[0]:
+                vcf_f.at[row.Index, '#CHROM'] = 'Remove'
+            else:
+                vcf_f.at[row.Index, '#CHROM'] = liftOver_result[0]
+                vcf_f.at[row.Index, 'POS'] = liftOver_result[1]
         except IndexError:
             vcf_f.at[row.Index, '#CHROM'] = 'Remove'
 
     vcf_f = vcf_f[~vcf_f['#CHROM'].str.contains('Remove', na=False)]
+
+    # Sort the VCF again, as some positions can change their order
+    vcf_f = vcf_f.sort_values(by=['#CHROM', 'POS'], key=lambda col: col.map(lambda x: chrom2int(norm_chr(x))))
     return(vcf_f)
 
 ##########
@@ -279,8 +286,9 @@ def simulate_sex(tumor_list_f:tuple[str, ...]) -> list[str]:
         elif 'F' not in tumor_sex_options and 'M' in tumor_sex_options:
             sex:str = "M"
         else:
-            continue
-        
+            # Tumor without sex information, so each donor keeps its position in the list
+            sex:str = "M" if random.random() < 0.5 else "F"
+
         sex_list.append(sex)
             
     return sex_list
@@ -330,8 +338,9 @@ def simulate_signatures(counts_f:pd.DataFrame) -> dict:
         elif base == 'M': 
             for _ in range(5):
                 repeat_base:str = ''
-                range_len:int = int(size) if int(size) < 5 else random.randint(5, 9)
-                context_length_updated:int = context_length if context_length < 5 else random.randint(4, range_len-1)
+                # 5+ classes: deletions of 5-9 bases, and microhomologies of 5+ bases need deletions of at least 6 bases
+                range_len:int = int(size) if int(size) < 5 else random.randint(5 if context_length < 5 else 6, 9)
+                context_length_updated:int = context_length if context_length < 5 else random.randint(5, range_len-1)
                 for _ in range(range_len):
                     if len(repeat_base) == 0:
                         repeat_base +=  random.choice(['A', 'C', 'G', 'T'])
@@ -341,7 +350,8 @@ def simulate_signatures(counts_f:pd.DataFrame) -> dict:
                 ref1:str = repeat_base+repeat_base[:context_length_updated]
                 ref2:str = repeat_base[-context_length_updated:]+repeat_base
                 ref_list.append(f"{ref1}|{ref2}")
-                alt_list.append(f"NA|{repeat_base[-1]}")
+                # The alternative allele is not used for microhomologies, so it keeps the microhomology length
+                alt_list.append(str(context_length_updated))
         
         ref:str = ','.join(ref_list)
         alt:str = ','.join(alt_list)
@@ -830,7 +840,7 @@ def process_chunk(chunk_data:tuple[pd.DataFrame, np.ndarray, np.ndarray], refGen
             # Exclude the first base from N
             if ':M:' in context_f:
                 ref1,ref2 = ref_f.split('|')
-                context_length:int = int(context_f.split(':')[-1])
+                context_length:int = int(alt_f) # Microhomology length (it can be longer than 5 in 5+ classes)
                 size:int|None = len(ref1)-int(context_length)
                 nt_options1_1:str = ''.join([nt for nt in nucleotides if nt != ref1[-(context_length+1)]])
                 nt_options1_2:str = ''.join([nt for nt in nucleotides if nt != ref1[context_length]])
@@ -912,7 +922,7 @@ def process_chunk(chunk_data:tuple[pd.DataFrame, np.ndarray, np.ndarray], refGen
                 m_option:int = int(not (mut_i.ref.split('|')[0] in m_ref))
 
                 if m_option == 0:
-                    m_context_length:int = int(mut_i.contexts.split(':')[-1])
+                    m_context_length:int = len(m_ref) - m_size_i - 2 # Pattern: flanking base + deletion + microhomology + flanking base
                     m_pos:int = position_i + ctx_indexes_i[index_choice] + m_context_length + 1
                     ref:str = m_ref[m_context_length:m_context_length + m_size_i + 1]
                     alt:str = ref[0]
@@ -989,12 +999,27 @@ def process_chunk(chunk_data:tuple[pd.DataFrame, np.ndarray, np.ndarray], refGen
     
     return tmp_donor_df_chunk
     
-def select_driver_mutations(tumor_list_f:tuple[str, ...], driver_profile_f:pd.DataFrame) -> dict:
-    
+def select_driver_mutations(tumor_list_f:tuple[str, ...], driver_profile_f:pd.DataFrame, refGenome:str) -> dict:
+
     """
     Function to select the driver mutations based on the simulated driver profile"""
 
     driver_database:pd.DataFrame = pd.read_csv("/oncoGAN/trained_models/driver_profile/driver_mutations_database.csv", delimiter=',')
+
+    # Indels are in MAF format ('-' as reference or alternative), so they are converted to VCF format using the previous base as anchor
+    fasta = Fasta(refGenome, sequence_always_upper=True)
+    chrom_prefix:str = 'chr' if 'chr1' in fasta.keys() else ''
+    indels:pd.DataFrame = driver_database[(driver_database['ref'] == '-') | (driver_database['alt'] == '-')]
+    for row in indels.itertuples():
+        if row.ref == '-': # Insertion after 'start'
+            anchor:str = fasta[f"{chrom_prefix}{row.chrom}"][row.start-1].seq
+            driver_database.at[row.Index, 'ref'] = anchor
+            driver_database.at[row.Index, 'alt'] = anchor + row.alt
+        else: # Deletion starting at 'start'
+            anchor:str = fasta[f"{chrom_prefix}{row.chrom}"][row.start-2].seq
+            driver_database.at[row.Index, 'start'] = row.start - 1
+            driver_database.at[row.Index, 'ref'] = anchor + row.ref
+            driver_database.at[row.Index, 'alt'] = anchor
 
     # For each donor, get the simulated number of driver mutations from the real dataset
     driver_mutations:dict = {}
@@ -1261,40 +1286,20 @@ def update_vafs_cna(vcf_f:pd.DataFrame, events:pd.DataFrame, nit_f:float, sex_f:
     mut_positions:dict = vcf_f[['#CHROM', 'POS']].to_dict('index')
     for his_type, his_id in history:
         if his_type == 'mutation':
-            ref_segments.assign_mutation(his_id, mut_positions[his_id])
+            ref_segments.assign_mutation(his_id, mut_positions[his_id]['#CHROM'], int(mut_positions[his_id]['POS']))
         elif his_type == 'cna':
             ref_segments.apply_cna(events.loc[his_id])
-    
-    # Group the final segments by chromosome
-    segments_by_chrom:dict = {}
-    for seg in ref_segments.segments_dict.values():
-        segments_by_chrom.setdefault(seg.chrom, []).append(seg)
 
     # Update VCF with new CNA driven VAFs #TODO - Ignore SVs that do not affect CN status
     new_info_column:list[str] = []
     nit_perc:float = 1.0 - nit_f
     initial_vaf:list[float] = np.random.normal(loc=0.9, scale=0.15, size=vcf_f.shape[0]).tolist()
     for mut in vcf_f.itertuples():
-        chrom:str = norm_chr(mut._1)
-        pos:int = int(mut.POS)
         info_str:str = mut.INFO
-        
-        cn_mut:int = 0
-        cn_total:int = 0
-        cna_ids:list[int] = []
-        alleles:list[str] = []
-        # Calculate cn_total and cn_mut directly from the final graph state
-        for seg in segments_by_chrom.get(chrom, []):
-            # Count segments that cover the mutation - Total Copy Number
-            if seg.contains(chrom, pos):
-                cn_total += 1
 
-                # Count segments that contain the mutation - Mutated Copy Number
-                if mut.Index in seg.mutations:
-                    cn_mut += 1
-                    actual_mut:dict = seg.mutations[mut.Index]
-                    cna_ids.append(actual_mut['cn'])
-                    alleles.append(actual_mut['allele'])
+        # Total copy number at the mutation position and alleles carrying the mutation
+        cn_total, alleles = ref_segments.annotate_mutation(mut.Index, mut._1, int(mut.POS))
+        cn_mut:int = len(alleles)
 
         # Calculate VAF
         m_vaf:float = 0.0
@@ -1312,7 +1317,7 @@ def update_vafs_cna(vcf_f:pd.DataFrame, events:pd.DataFrame, nit_f:float, sex_f:
             info_dict[k] = v
         info_dict['AF'] = str(round(m_vaf, 2))
         info_dict['TA'] = str(cn_total)
-        info_dict['AL'] = ",".join([str(i) for i in cna_ids]) if cna_ids else "."
+        info_dict['AL'] = ",".join(alleles) if alleles else "."
         
         new_info = []
         for k in ["MUTID", "AF", "TA", "AL", "MS", "SBSCTX", "IDCTX", "HPR", "MHR"]: #Info tags
@@ -1472,7 +1477,7 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
 
         # Simulate driver profiles
         driver_profiles:pd.DataFrame = simulate_driver_profile(counts_tumor_tag)
-        driver_mutations:dict = select_driver_mutations(counts_tumor_tag, driver_profiles)
+        driver_mutations:dict = select_driver_mutations(counts_tumor_tag, driver_profiles, refGenome)
         counts_drivers_total:pd.Series = counts_total + driver_profiles.sum(axis=1)
         
         # Simulate VAFs or leave them empty to be simulated depending on CNA status
@@ -1523,10 +1528,12 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
                 out.write(f"##fileDate={date.today().strftime('%Y%m%d')}\n")
                 out.write(f"##source=OncoGAN-v{VERSION}\n")
                 out.write(f"##reference={'hg19' if hg19 else 'hg38'}\n")
+                out.write(f"##sex={sex[idx]}\n")
+                out.write(f"##purity={1 - nit_list[idx]:.2f}\n")
                 out.write('##INFO=<ID=MUTID,Number=A,Type=Integer,Description="Mutation ID">\n')
                 out.write('##INFO=<ID=AF,Number=A,Type=Float,Description="Allele Frequency">\n')
                 out.write('##INFO=<ID=TA,Number=A,Type=Integer,Description="Total number of alleles in which the mutation can appear">\n')
-                out.write('##INFO=<ID=AL,Number=A,Type=String,Description="Copy Number IDs in which the mutation is located">\n')
+                out.write('##INFO=<ID=AL,Number=.,Type=String,Description="Alleles carrying the mutation. H1 and H2 are the parental haplotypes, and each _dup<event_id> suffix is a copy made by that event in the _sv.tsv file">\n')
                 out.write('##INFO=<ID=MS,Number=A,Type=String,Description="Mutation type or mutational signature assigned to each mutation. Available options are: SBS (single base substitution signature), DNP (dinucleotide polymorphism), TNP (trinucleotide polymorphism), ID (indel signature), driver_* (driver mutation sampled from real donors), medium_ins/del (>5 indel size <=10), big_ins/del (>10 indel size <=25)">\n')
                 out.write('##INFO=<ID=SBSCTX,Number=A,Type=String,Description="SBS96 context">\n')
                 out.write('##INFO=<ID=IDCTX,Number=A,Type=String,Description="Indel context">\n')
@@ -1542,6 +1549,8 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
                 out.write(f"##fileDate={date.today().strftime('%Y%m%d')}\n")
                 out.write(f"##source=OncoGAN-v{VERSION}\n")
                 out.write(f"##reference={'hg19' if hg19 else 'hg38'}\n")
+                out.write(f"##sex={sex[idx]}\n")
+                out.write(f"##purity={1 - nit_list[idx]:.2f}\n")
                 out.write('##INFO=<ID=MUTID,Number=A,Type=Integer,Description="Mutation ID">\n')
                 out.write('##INFO=<ID=AF,Number=A,Type=Float,Description="Allele Frequency">\n')
                 out.write('##INFO=<ID=MS,Number=A,Type=String,Description="Mutation type or mutational signature assigned to each mutation. Available options are: SBS (single base substitution signature), DNP (dinucleotide polymorphism), TNP (trinucleotide polymorphism), ID (indel signature), driver_* (driver mutation sampled from real donors), medium_ins/del (>5 indel size <=10), big_ins/del (>10 indel size <=25)">\n')

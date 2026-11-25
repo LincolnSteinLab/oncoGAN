@@ -1,262 +1,178 @@
-import pickle
 import re
 import random
 import pandas as pd
-import numpy as np
 
-def norm_chr(chrom):
-    
+def norm_chr(chrom) -> str:
+
     """
     Helper function to standardize chromosome names
     """
-    
+
     return str(chrom).replace('chr', '')
 
 class Segment:
-    def __init__(self, seg_id:int, name:str, hap:str, chrom:str, start:int, end:int, cna_id:int=0):
-        self.seg_id:int = seg_id
-        self.name:str = name
+    def __init__(self, hap:str, chrom:str, start:int, end:int, label:str, mutations:dict|None=None):
         self.hap:str = hap
         self.chrom:str = chrom
-        self.start:int = start
-        self.end:int = end
-        self.cna_id:int = cna_id
-        self.mutations:dict = {}
+        self.start:int = start # 0-based (SimChA coordinates)
+        self.end:int = end # 0-based, not included
+        self.label:str = label # Allele lineage: H1, H2 and one '_dup<event_id>' for each CNA event that copied it
+        self.mutations:dict = mutations if mutations is not None else {} # Mutation ID -> 1-based position
+
+    @property
+    def length(self) -> int:
+        return self.end - self.start
 
     def contains(self, chrom:str, pos:int) -> bool:
 
         """
-        Function to check if a given genomic position (mutation) falls within this segment
+        Function to check if a given 1-based position (mutation) falls within this segment. The chromosome must be already standardized
         """
 
         return self.chrom == chrom and self.start < pos <= self.end
-    
-    def extract(self, chrom:str, start:int, end:int) -> dict:
-        
+
+    def sub_segment(self, start_offset:int, end_offset:int, label:str) -> 'Segment':
+
         """
-        Function to extract mutations from this segment
+        Function to copy part of this segment, together with its mutations
         """
-        
-        q_chr:str = norm_chr(chrom)
-        extracted:dict = {}
-        for mut_id, mut in self.mutations.items():
-            if mut['chrom'] == q_chr and start < mut['pos'] <= end:
-                extracted[mut_id] = mut.copy() 
-        return extracted
+
+        start:int = self.start + start_offset
+        end:int = self.start + end_offset
+        mutations:dict = {mut_id: pos for mut_id, pos in self.mutations.items() if start < pos <= end}
+        return Segment(self.hap, self.chrom, start, end, label, mutations)
+
+    def region(self) -> str:
+
+        """
+        Region in SimChA format
+        """
+
+        return f"{self.hap}>chr{self.chrom}[{self.start}:{self.end})"
 
 class TumorGenome:
-    def __init__(self, fai_path:str, sex:str):
-        self.segments_dict:dict = {}
-        self.next_seg_id:int = 0
+    def __init__(self, chrom_sizes_path:str, sex:str):
 
-        with open(fai_path, 'r') as fai:
-            for line in fai:
+        """
+        The genome is a list of contigs (as in SimChA), and each contig is a list of segments. Contig indexes are the ones used in SimChA event descriptions
+        """
+
+        self.contigs:list[list[Segment]] = []
+        self.segments_by_chrom:dict|None = None
+
+        chrom_sizes:list[tuple[str, int]] = []
+        with open(chrom_sizes_path, 'r') as sizes:
+            for line in sizes:
                 cols:list = line.strip().split('\t')
-                chrom:str = norm_chr(cols[0])
-                length:int = int(cols[1])
-                
-                # Males have one copy of X (H1) and Y (H2), females two copies of X and no Y
-                if chrom == 'X':
-                    haps:list[str] = ['H1'] if sex == 'M' else ['H1', 'H2']
-                elif chrom == 'Y':
-                    haps:list[str] = ['H1'] if sex == 'M' else []
-                else:
-                    haps:list[str] = ['H1', 'H2']
+                chrom_sizes.append((norm_chr(cols[0]), int(cols[1])))
 
-                for hap in haps:
-                    seg_name:str = f"{hap}>chr{chrom}[0:{length})_C1"
-                    seg = Segment(
-                        seg_id=self.next_seg_id,
-                        name=seg_name,
-                        hap=hap,
-                        chrom=chrom,
-                        start=0,
-                        end=length
-                    )
-                    self.segments_dict[seg_name] = seg
-                    self.next_seg_id += 1
+        # First all H1 chromosomes, then all H2 chromosomes. Males have X in H1 and Y in H2, females two copies of X and no Y
+        for hap in ['H1', 'H2']:
+            for chrom, length in chrom_sizes:
+                if chrom == 'X' and hap == 'H2' and sex == 'M':
+                    continue
+                if chrom == 'Y' and not (hap == 'H2' and sex == 'M'):
+                    continue
+                self.contigs.append([Segment(hap, chrom, 0, length, label=hap)])
 
-    def parse_regions(self, regions_str:str) -> list[dict]:
+    @staticmethod
+    def contig_length(contig:list[Segment]) -> int:
+        return sum(seg.length for seg in contig)
+
+    @staticmethod
+    def copy_range(contig:list[Segment], start:int, end:int, label_suffix:str='') -> list[Segment]:
 
         """
-        Function to extract information (hap, chrom, start, end) from region string
+        Function to copy the [start, end) range of a contig (contig coordinates). The suffix is added to the label of the new copies
         """
-        
-        if pd.isna(regions_str) or str(regions_str).strip() in ['[]', '']:
-            return []
-        
-        pattern:str = r'(H[12])>chr([A-Za-z0-9_]+)\[(\d+):(\d+)\)'
-        matches:list = re.findall(pattern, str(regions_str))
-        
-        return [{
-            'hap': hap,
-            'chrom': chrom,
-            'start': int(start),
-            'end': int(end)
-        } for hap, chrom, start, end in matches]
 
-    def find_overlapping_segments(self, hap:str, chrom:str, start:int, end:int) -> list[str]:
-
-        """
-        Function to find overlapping segments (same haplotype and chromosome)
-        """
-        
-        q_chr:str = norm_chr(chrom)
-        matches:list = []
-        for seg_name, seg in self.segments_dict.items():
-            if seg.hap != hap or seg.chrom != q_chr:
-                continue
-            if (seg.start < end) and (seg.end > start):
-                matches.append(seg_name)
-        return matches
+        segments:list[Segment] = []
+        offset:int = 0
+        for seg in contig:
+            seg_start:int = max(start, offset)
+            seg_end:int = min(end, offset + seg.length)
+            if seg_start < seg_end:
+                segments.append(seg.sub_segment(seg_start - offset, seg_end - offset, seg.label + label_suffix))
+            offset += seg.length
+        return segments
 
     def apply_cna(self, row:pd.Series):
 
         """
-        Function to remodelate segments based on copy number alteration events. It also transfers/removes mutations present in new/removed segments
+        Function to apply a SimChA copy number event to the genome. The mutations in the affected segments are copied or removed with them
         """
-        
-        # Extract event information
+
         event_type:str = row['event_type']
-        
-        r_lost_raw:str = row.get('regions_lost', '')
-        r_gained_raw:str = row.get('regions_gained', '')
-        
-        regions_lost:list = [r.strip() for r in str(r_lost_raw).lstrip('[').rstrip(']').split(',') if r.strip()]
-        regions_gained:list = [r.strip() for r in str(r_gained_raw).lstrip('[').rstrip(']').split(',') if r.strip()]
-        regions_gained_parsed:list = self.parse_regions(r_gained_raw)
+        dup_suffix:str = f"_dup{row['event_id']}"
 
-        # Create new segments
-        to_rm:dict = {}
-        if regions_gained: 
-            for idx, region in enumerate(regions_gained):
-                region_info:dict = regions_gained_parsed[idx]
+        # Whole genome doubling copies every contig (also the empty ones, to keep SimChA indexes)
+        if event_type == 'WholeGenomeDoubling':
+            self.contigs += [self.copy_range(contig, 0, self.contig_length(contig), dup_suffix) for contig in self.contigs]
+            self.segments_by_chrom = None
+            return
 
-                c_matching:list = [k for k in self.segments_dict.keys() if k.startswith(region)]
-                next_copy:int = len(c_matching) + 1 if c_matching else 1
-                new_seg_name:str = f"{region}_C{next_copy}"
-                new_seg = Segment(
-                    seg_id=self.next_seg_id, 
-                    name=new_seg_name, 
-                    hap=region_info['hap'],
-                    chrom=region_info['chrom'],
-                    start=region_info['start'],
-                    end=region_info['end'],
-                    cna_id=row['event_id']
-                )
-                self.segments_dict[new_seg_name] = new_seg
-                self.next_seg_id += 1
+        # The rest of events affect a single contig: contig:<index>;length:<length>;start:<start>;end:<end>
+        description:dict = dict(item.split(':') for item in str(row['description']).split(';') if ':' in item)
+        contig_id:int = int(description['contig'])
+        contig:list[Segment] = self.contigs[contig_id]
+        length:int = self.contig_length(contig)
+        start:int = int(description.get('start', 0))
+        end:int = int(description.get('end', length))
 
-                # If no regions were lost, inherit from matching/overlapping parents
-                if not regions_lost:
-                    intervals_to_extract:list[tuple[Segment, int, int]] = []
-                    
-                    # Scenario A: Exact match found
-                    if c_matching:
-                        chosen_parent:Segment = self.segments_dict[random.choice(c_matching)]
-                        intervals_to_extract.append((
-                            chosen_parent, 
-                            region_info['start'], 
-                            region_info['end']
-                        ))
-                    
-                    # Scenario B: Need to stitch / choose from overlapping segments
-                    else: 
-                        c_start:int = region_info['start']
-                        c_end:int = region_info['end']
-                        
-                        parent_names:list = self.find_overlapping_segments(
-                            hap=region_info['hap'], chrom=region_info['chrom'],
-                            start=c_start, end=c_end
-                        )
-                        candidate_parents:list = [self.segments_dict[n] for n in parent_names]
-                        
-                        # Cover segments to transfer non-overlapping mutations
-                        curr:int = c_start
-                        while curr < c_end:
-                            ## Find all candidate segments that cover our current position
-                            covering:list = [p for p in candidate_parents if p.start <= curr < p.end]
-                            
-                            ## If there's a gap in the graph, jump to the next available parent
-                            if not covering:
-                                future:list = [p for p in candidate_parents if p.start > curr]
-                                if not future: break
-                                curr = min(p.start for p in future)
-                                continue
-                                
-                            ## Randomly choose one parent
-                            chosen_parent:Segment = random.choice(covering)
-                            
-                            ## Check how far we can walk with this parent
-                            chunk_end:int = min(c_end, chosen_parent.end)
-                            
-                            ## Save this specific chunk for extraction
-                            intervals_to_extract.append((chosen_parent, curr, chunk_end))
-                            
-                            ## Move forward to where this parent ends
-                            curr = chunk_end
-                    
-                    # Apply the calculated intervals
-                    child_seg:Segment = self.segments_dict[new_seg_name]
-                    for parent_seg, ext_start, ext_end in intervals_to_extract:
-                        extracted:dict = parent_seg.extract(child_seg.chrom, ext_start, ext_end)
-                        for mut_id, mut in extracted.items():
-                            mut['allele'] = child_seg.name
-                            mut['cn'] = child_seg.cna_id
-                            child_seg.mutations[mut_id] = mut
-        
-        # Transfer parent mutations to new segments if regions were also lost
-        if regions_gained and regions_lost:
-            for region_l in regions_lost:
-                c_matching_l:list = [k for k in self.segments_dict.keys() if k.startswith(region_l)]
-                if not c_matching_l: 
-                    continue
-                
-                region_l_ch:str = random.choice(c_matching_l)
-                to_rm[region_l] = region_l_ch
-                parent_seg:Segment = self.segments_dict[region_l_ch]
-                
-                for region_g in regions_gained:
-                    c_matching_g:list = [k for k in self.segments_dict.keys() if k.startswith(region_g)]
-                    if not c_matching_g: 
-                        continue
-                        
-                    region_g_ch:str = random.choice(c_matching_g)
-                    child_seg:Segment = self.segments_dict[region_g_ch]
-                    inherited_mutations:dict = parent_seg.extract(child_seg.chrom, child_seg.start, child_seg.end)
-                    
-                    for mut_id, mut in inherited_mutations.items():
-                        if event_type in ['InternalDuplication', 'CentromereBoundDuplication']:
-                            mut['allele'] = child_seg.name
-                            mut['cn'] = child_seg.cna_id
-                        child_seg.mutations[mut_id] = mut
-        
-        # Remove lost segments
-        if regions_lost:
-            for region in regions_lost:
-                region_to_rm:str = to_rm.get(region)
-                if not region_to_rm:
-                    c_matching:list = [k for k in self.segments_dict.keys() if k.startswith(region)]
-                    if c_matching:
-                        region_to_rm:str = random.choice(c_matching)
-                if region_to_rm:
-                    self.segments_dict.pop(region_to_rm, None)
+        if event_type == 'ChromDeletion':
+            self.contigs[contig_id] = []
+        elif event_type in ['TailDeletion', 'ArmDeletion', 'InternalDeletion', 'CentromereBoundDeletion']:
+            self.contigs[contig_id] = self.copy_range(contig, 0, start) + self.copy_range(contig, end, length)
+        elif event_type == 'ChromDuplication':
+            self.contigs.append(self.copy_range(contig, 0, length, dup_suffix))
+        elif event_type in ['TailDuplication', 'ArmDuplication']:
+            self.contigs.append(self.copy_range(contig, start, end, dup_suffix))
+        elif event_type in ['InternalDuplication', 'CentromereBoundDuplication']:
+            # Tandem duplication: the second copy of the [start, end) range is the new one
+            self.contigs[contig_id] = self.copy_range(contig, 0, end) + self.copy_range(contig, start, end, dup_suffix) + self.copy_range(contig, end, length)
+        else:
+            raise ValueError(f"CNA event '{event_type}' is not supported when annotating mutations")
 
-    def assign_mutation(self, mut_id:int, info):
+        self.segments_by_chrom = None
+
+    def chrom_segments(self, chrom:str) -> list[Segment]:
 
         """
-        Function to assign a mutation to a specific segment
+        Function to get all the segments of a chromosome
         """
-        
-        chrom, pos = norm_chr(info['#CHROM']), int(info['POS'])
-        
-        candidates:list = [seg for seg in self.segments_dict.values() if seg.contains(chrom, pos)]
+
+        if self.segments_by_chrom is None:
+            self.segments_by_chrom = {}
+            for contig in self.contigs:
+                for seg in contig:
+                    self.segments_by_chrom.setdefault(seg.chrom, []).append(seg)
+        return self.segments_by_chrom.get(chrom, [])
+
+    def assign_mutation(self, mut_id:int, chrom:str, pos:int):
+
+        """
+        Function to assign a mutation to one of the alleles present at that position
+        """
+
+        chrom = norm_chr(chrom)
+        candidates:list[Segment] = [seg for seg in self.chrom_segments(chrom) if seg.contains(chrom, pos)]
         if candidates:
-            chosen_seg:Segment = random.choice(candidates)
-            chosen_seg.mutations[mut_id] = {
-                'id': mut_id, 
-                'chrom': chrom, 
-                'pos': pos,
-                'allele': chosen_seg.name,
-                'cn': chosen_seg.cna_id
-            }
+            random.choice(candidates).mutations[mut_id] = pos
+
+    def annotate_mutation(self, mut_id:int, chrom:str, pos:int) -> tuple[int, list[str]]:
+
+        """
+        Function to get the total number of alleles at the mutation position and the alleles carrying the mutation
+        """
+
+        chrom = norm_chr(chrom)
+        cn_total:int = 0
+        alleles:list[str] = []
+        for seg in self.chrom_segments(chrom):
+            if seg.contains(chrom, pos):
+                cn_total += 1
+                if mut_id in seg.mutations:
+                    alleles.append(seg.label)
+        # Sort the alleles by lineage (H1, H1_dup2, H1_dup2_dup10, H1_dup10, H2...)
+        alleles = sorted(alleles, key=lambda label: [int(n) for n in re.findall(r'\d+', label)])
+        return (cn_total, alleles)
