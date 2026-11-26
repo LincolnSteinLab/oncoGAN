@@ -68,13 +68,45 @@ default_cna_tumors:dict[str, list[str]] = {
 # Miscellaneous #
 #################
 
+def parse_clones(clones:str) -> list[tuple[float, str|None]]:
+
+    """
+    Parse the clone structure defined by the user (--clones option or 'Clones' column of the template). Each comma separated value is a subclone (C1, C2...)
+    with the fraction of tumor cells that belong only to it at the end of the simulation, and optionally its parent after ':' (e.g. 0.4,0.2:C1,0.3:C0).
+    Subclones without parent descend from a random previous clone. '0' means no subclones
+    """
+
+    clones = str(clones).replace(' ', '')
+    if clones == '0':
+        return []
+
+    structure:list[tuple[float, str|None]] = []
+    for clone_i, value in enumerate(clones.split(','), start=1):
+        fraction_str, _, parent = value.partition(':')
+        try:
+            fraction:float = float(fraction_str)
+        except ValueError:
+            raise ValueError(f"Clone fractions must be numbers (e.g. 0.4,0.2:C1,0.3), not '{fraction_str}' in '{clones}'")
+        if fraction <= 0 or fraction > 1:
+            raise ValueError(f"Clone fractions must be between 0 and 1, not '{fraction_str}' in '{clones}'")
+        # The parent must be the truncal clone or a previous subclone
+        parent = parent.upper()
+        if parent and parent not in [f"C{i}" for i in range(clone_i)]:
+            raise ValueError(f"The parent of C{clone_i} must be one of {', '.join(f'C{i}' for i in range(clone_i))}, not '{parent}' in '{clones}'")
+        structure.append((fraction, parent if parent else None))
+
+    if sum(fraction for fraction, _ in structure) > 1 + 1e-9:
+        raise ValueError(f"The sum of the clone fractions can't be higher than 1: '{clones}'")
+
+    return structure
+
 def validate_template(template:str, default_tumors:list[str]) -> pd.DataFrame:
 
     """
     Check that the template file provided by the user is correct
     """
 
-    df:pd.DataFrame = pd.read_csv(template)
+    df:pd.DataFrame = pd.read_csv(template, dtype={"Clones": str})
 
     # Check "tumor" values exist in default_tumors
     invalid_tumors:set = set(df["Tumor"]) - set(default_tumors)
@@ -88,8 +120,18 @@ def validate_template(template:str, default_tumors:list[str]) -> pd.DataFrame:
         bad_rows:pd.DataFrame = df.loc[invalid_nint, ["NinT"]]
         raise ValueError(f"'NinT' must be a float between 0 and 1. Invalid values found:\n{bad_rows}")
 
+    # Check the clone structure of each donor (optional column, empty values use the '--clones' option or a random tree)
+    if "Clones" not in df.columns:
+        df["Clones"] = None
+    for donor_id, donor_clones in zip(df["ID"], df["Clones"]):
+        if not pd.isna(donor_clones):
+            try:
+                parse_clones(donor_clones)
+            except ValueError as error:
+                raise ValueError(f"Invalid 'Clones' value for donor {donor_id}: {error}")
+
     # Convert signature values to integers
-    cols_to_int:pd.Index = df.columns.difference(["ID", "Tumor", "NinT"])
+    cols_to_int:pd.Index = df.columns.difference(["ID", "Tumor", "NinT", "Clones"])
     df[cols_to_int] = (df[cols_to_int].apply(pd.to_numeric, errors="coerce").fillna(0).astype(int))
 
     # Long indels are simulated by the 5+ classes of the ID signatures, so medium/big indel columns from old templates are ignored
@@ -1277,7 +1319,7 @@ def add_inv_tra_events(cna_config:dict, n_inv:int, n_tra:int) -> dict:
 
     return cna_config
 
-def simulate_clone_tree(cna_config:dict) -> pd.DataFrame:
+def simulate_clone_tree(cna_config:dict, clone_structure:list[tuple[float, str|None]]|None=None) -> pd.DataFrame:
 
     """
     Function to simulate the clonal tree of a donor. C0 is the truncal clone (most recent common ancestor of all tumor cells) and the root of the tree,
@@ -1285,22 +1327,38 @@ def simulate_clone_tree(cna_config:dict) -> pd.DataFrame:
         - Distance: number of CNA/SV events in the branch leading to the clone (SimChA tree mode)
         - Share: fraction of the donor mutations that appear in that branch (same as for the events, as a molecular clock)
         - CCF: cancer cell fraction, the fraction of tumor cells that descend from the clone
+    If clone_structure is given (--clones option or template), each subclone has the fraction of tumor cells that belong only to it at the end of the simulation
+    (excluding its own subclones) and optionally its parent, and the rest of the cells belong to C0. Otherwise, the number of subclones and their CCFs are random
     """
 
-    # Number of subclones. Most PCAWG tumors have 1-2 detectable subclones (Dentro et al. 2021, Cell)
-    n_subclones:int = random.choices([0, 1, 2, 3], weights=[0.05, 0.45, 0.35, 0.15])[0]
+    if clone_structure is None:
+        # Number of subclones. Most PCAWG tumors have 1-2 detectable subclones (Dentro et al. 2021, Cell)
+        n_subclones:int = random.choices([0, 1, 2, 3], weights=[0.05, 0.45, 0.35, 0.15])[0]
 
-    # Truncal clone
-    clones:list[dict] = [{'ID': 'C0', 'ParentID': 'C0', 'CCF': 1.0}]
-    for clone_i in range(1, n_subclones + 1):
-        # The parent must have enough free cells (its CCF minus the CCF of its current subclones)
-        free_ccf:dict = {clone['ID']: clone['CCF'] - sum(c['CCF'] for c in clones if c['ParentID'] == clone['ID'] and c['ID'] != clone['ID']) for clone in clones}
-        parents:list[str] = [clone_id for clone_id, free in free_ccf.items() if free >= 0.2]
-        if not parents:
-            break
-        parent:str = random.choice(parents)
-        # Subclones have a CCF of at least 0.1, so their mutations are detectable
-        clones.append({'ID': f"C{clone_i}", 'ParentID': parent, 'CCF': round(random.uniform(0.1, 0.8 * free_ccf[parent]), 3)})
+        # Truncal clone
+        clones:list[dict] = [{'ID': 'C0', 'ParentID': 'C0', 'CCF': 1.0}]
+        for clone_i in range(1, n_subclones + 1):
+            # The parent must have enough free cells (its CCF minus the CCF of its current subclones)
+            free_ccf:dict = {clone['ID']: clone['CCF'] - sum(c['CCF'] for c in clones if c['ParentID'] == clone['ID'] and c['ID'] != clone['ID']) for clone in clones}
+            parents:list[str] = [clone_id for clone_id, free in free_ccf.items() if free >= 0.2]
+            if not parents:
+                break
+            parent:str = random.choice(parents)
+            # Subclones have a CCF of at least 0.1, so their mutations are detectable
+            clones.append({'ID': f"C{clone_i}", 'ParentID': parent, 'CCF': round(random.uniform(0.1, 0.8 * free_ccf[parent]), 3)})
+    else:
+        # Each subclone descends from its parent, or from a random previous clone (C0 or a previous subclone) if it is not defined
+        clones:list[dict] = [{'ID': 'C0', 'ParentID': 'C0'}]
+        for clone_i, (_, parent) in enumerate(clone_structure, start=1):
+            clones.append({'ID': f"C{clone_i}", 'ParentID': parent if parent is not None else random.choice([clone['ID'] for clone in clones])})
+        # The CCF of a clone is its own fraction plus the CCF of its subclones (subclones always come after their parent)
+        fractions:list[float] = [fraction for fraction, _ in clone_structure]
+        fractions = [max(0.0, 1.0 - sum(fractions))] + fractions
+        for clone_i in reversed(range(len(clones))):
+            children_ccf:float = sum(clone['CCF'] for clone in clones[clone_i + 1:] if clone['ParentID'] == clones[clone_i]['ID'])
+            clones[clone_i]['CCF'] = fractions[clone_i] + children_ccf
+        for clone in clones:
+            clone['CCF'] = round(clone['CCF'], 3)
     clone_tree:pd.DataFrame = pd.DataFrame(clones)
 
     # Branch lengths: most of the mutations are truncal, and the rest are split among the subclones
@@ -1318,7 +1376,7 @@ def simulate_clone_tree(cna_config:dict) -> pd.DataFrame:
 
     return clone_tree[['ID', 'ParentID', 'Distance', 'Share', 'CCF']]
 
-def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:bool, prefix_list_f:tuple[str, ...]) -> tuple[dict, dict, dict]:
+def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:bool, prefix_list_f:tuple[str, ...], clone_list_f:tuple[list|None, ...]) -> tuple[dict, dict, dict]:
 
     """
     Function to simulate the clonal tree, and the CNA and SV profiles of each clone for each donor based on SimChA tool (tree mode)
@@ -1352,7 +1410,7 @@ def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:
             # Simulate the clonal tree and run SimChA in tree mode (each clone starts from the karyotype of its parent). Try again with a new seed and tree if it fails
             for _ in range(5):
                 cna_config['SimParams']['Seed'] = random.randint(0, 2**31 - 1)
-                clone_tree:pd.DataFrame = simulate_clone_tree(cna_config)
+                clone_tree:pd.DataFrame = simulate_clone_tree(cna_config, clone_list_f[idx])
 
                 # Save the config and the tree in the temp directory
                 cna_donor_config_json:str = f'{tmp_donor_results_dir}/simcha{idx}_config.json'
@@ -1594,10 +1652,15 @@ def availTumors(default_tumors_f:list[str]=default_tumors):
               default=True,
               show_default=True,
               help="Save plots")
+@click.option("--clones", "clones",
+              type=click.STRING,
+              default=None,
+              show_default=False,
+              help="Subclones of each donor: comma separated fractions of tumor cells that belong only to each subclone (C1, C2...) at the end of the simulation, optionally followed by ':' and the parent clone (e.g. 0.4,0.2:C1,0.3:C0). The rest of the cells belong to the truncal clone (C0). Use 0 for no subclones. Default is a random tree for each donor. Check the README for more details")
 @click.version_option(version=VERSION,
                       package_name="OncoGAN",
                       prog_name="OncoGAN")
-def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19, simulateMuts, simulateCNA_SV, savePlots):
+def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19, simulateMuts, simulateCNA_SV, savePlots, clones):
 
     """
     Command to simulate mutations (VCF), CNAs and SVs for different tumor types using a Flow-Matching Diffusion model
@@ -1611,6 +1674,14 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
     if tumor is not None and template is not None:
         raise click.UsageError("You cannot provide both a tumor type using the '--tumor' option and a template using the '--template' option at the same time. Please choose one of the two options. Run 'availTumors' subcommand to check the list of available tumors that can be simulated.")
 
+    # Check the clone structure
+    clone_structure:list[tuple[float, str|None]]|None = None
+    if clones is not None:
+        try:
+            clone_structure = parse_clones(clones)
+        except ValueError as error:
+            raise click.UsageError(f"'--clones': {error}")
+
     # Create the output directory if it doesn't exist
     if not os.path.exists(outDir):
         os.makedirs(outDir)
@@ -1620,12 +1691,15 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
         counts:pd.DataFrame = simulate_counts(tumor, nCases)
         prefix_list:tuple[str, ...] = tuple(f"{(prefix or 'sim')}{idx+1}" for idx in range(nCases))
         nit_list:tuple[float, ...] = tuple(nit for _ in range(nCases))
+        clone_list:tuple[list|None, ...] = tuple(clone_structure for _ in range(nCases))
         counts_tumor_tag:tuple[str, ...] = tuple(counts.pop('Tumor').to_list())
         counts_total:pd.Series = counts.sum(axis=1).astype(int)
     else:
         counts:pd.DataFrame = validate_template(template, default_tumors)
         prefix_list:tuple[str, ...] = tuple(counts.pop('ID').to_list())
         nit_list:tuple[float, ...] = tuple(counts.pop('NinT').to_list())
+        # Donors without a clone structure in the template use the '--clones' option (or a random tree)
+        clone_list:tuple[list|None, ...] = tuple(clone_structure if pd.isna(donor_clones) else parse_clones(donor_clones) for donor_clones in counts.pop('Clones'))
         counts_tumor_tag:tuple[str, ...] = tuple(counts.pop('Tumor').to_list())
         counts_total:pd.Series = counts.sum(axis=1).astype(int)
 
@@ -1655,7 +1729,7 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
             
     if simulateCNA_SV:
         # Simulate CNA and SV profiles
-        cna_profile, sv_profile, clone_trees = simulate_cna_sv_profile(counts_tumor_tag, sex, hg19, prefix_list)
+        cna_profile, sv_profile, clone_trees = simulate_cna_sv_profile(counts_tumor_tag, sex, hg19, prefix_list, clone_list)
 
     # Assemble one donor at a time
     for idx, case_tumor in tqdm(enumerate(counts_tumor_tag), desc = "Donors"):
