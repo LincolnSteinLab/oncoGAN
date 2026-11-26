@@ -149,6 +149,13 @@ vcfGANerator --help
 #                          the truncal clone (C0). Use 0 for no subclones.
 #                          Default is a random tree for each donor. Check the
 #                          README for more details
+#  --AF-noise / --no-AF-noise
+#                          Add sequencing noise to the AF (reads sampled with
+#                          '--depth' coverage) when simulating CNA-SV events.
+#                          If not, the AF is the expected value from the copy
+#                          number and clone structure  [default: AF-noise]
+#  --depth INTEGER RANGE   Mean sequencing depth used to add noise to the AF
+#                          [default: 60; x>=1]
 #  --version               Show the version and exit
 #  --help                  Show this message and exit
 ```
@@ -204,7 +211,7 @@ The cancer cell fraction (CCF) of a clone is the fraction of tumor cells that de
 | `0.3:C0,0.5:C1` | `C0 → C1 → C2` (linear) | C0: 0.2, C1: 0.3, C2: 0.5 | C0: 1, C1: 0.8, C2: 0.5 |
 | `0.2,0.3:C1,0.1` | `C0 → C1 → C2` and `C3` under a random clone | C0: 0.4, C1: 0.2, C2: 0.3, C3: 0.1 | depends on the parent of `C3` |
 
-For example, in the linear tree (`0.3:C0,0.5:C1`), a mutation that appears in `C1` is carried by the cells of `C1` and `C2` (CCF = 0.3 + 0.5 = 0.8). With a 100% pure tumor and two copies of the region, its expected AF is 0.8 / 2 = 0.4, while a truncal mutation has an AF of 0.5 and a mutation of `C2` an AF of 0.25. In the branching tree (`0.4:C0,0.3:C0`), mutations of `C1` and `C2` are never in the same cell.
+For example, in the linear tree (`0.3:C0,0.5:C1`), a mutation that appears in `C1` is carried by the cells of `C1` and `C2` (CCF = 0.3 + 0.5 = 0.8). With a 100% pure tumor and two copies of the region, its expected AF is 0.8 / 2 = 0.4, while a truncal mutation has an AF of 0.5 and a mutation of `C2` an AF of 0.25. In the branching tree (`0.4:C0,0.3:C0`), mutations of `C1` and `C2` are never in the same cell. When AF noise is added (`--AF-noise`, default), the AF is sampled around these expected values.
 
 The number of mutations and CNA-SV events of each clone is always random, with most of them in `C0`. When using a [template](template_custom_simulation.csv), the `Clones` column defines a different tree for each donor with the same format. The value must be between quotes, since it contains commas (e.g. `"0.4,0.2:C1"`). Donors with an empty value use the `--clones` option, or a random tree if it's not provided.
 

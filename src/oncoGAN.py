@@ -1457,10 +1457,11 @@ def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:
 
     return (cna, sv, clones)
 
-def update_vafs_cna(vcf_f:pd.DataFrame, events:pd.DataFrame, clone_tree:pd.DataFrame, nit_f:float, sex_f:str, hg19:bool) -> tuple[pd.DataFrame, pd.DataFrame]:
+def update_vafs_cna(vcf_f:pd.DataFrame, events:pd.DataFrame, clone_tree:pd.DataFrame, nit_f:float, sex_f:str, hg19:bool, depth:int|None=None) -> tuple[pd.DataFrame, pd.DataFrame]:
 
     """
-    Function to assign each mutation to a clone and compute its VAF regarding the CNA events and the clonal composition of the tumor
+    Function to assign each mutation to a clone and compute its VAF regarding the CNA events and the clonal composition of the tumor.
+    If depth is given, the AF is sampled from the reads (binomial noise) instead of using the expected value
     """
 
     # Assign each mutation to the clone (branch of the tree) where it appears. Driver mutations are truncal
@@ -1536,14 +1537,22 @@ def update_vafs_cna(vcf_f:pd.DataFrame, events:pd.DataFrame, clone_tree:pd.DataF
         for item in info_str.split(';'):
             k, v = item.split('=')
             info_dict[k] = v
-        info_dict['AF'] = str(round(m_vaf, 3))
+        if depth is None:
+            info_dict['AF'] = str(round(m_vaf, 3))
+        elif m_vaf > 0:
+            # Sequencing noise: the number of reads covering the mutation and the reads with the mutated allele are sampled
+            mut_depth:int = max(1, int(np.random.poisson(depth)))
+            alt_reads:int = int(np.random.binomial(mut_depth, min(m_vaf, 1.0)))
+            # At least one read supports each mutation, so the simulated number of mutations doesn't change
+            info_dict['AF'] = str(round(max(1, alt_reads) / mut_depth, 3))
+            info_dict['DP'] = str(mut_depth)
         info_dict['TA'] = str(cn_total)
         info_dict['AL'] = ",".join(alleles) if alleles else "."
         info_dict['CL'] = mut_clone[mut.Index]
         info_dict['CCF'] = str(round(mut_ccf, 3))
         
         new_info = []
-        for k in ["MUTID", "AF", "TA", "AL", "CL", "CCF", "MS", "SBSCTX", "IDCTX", "HPR", "MHR"]: #Info tags
+        for k in ["MUTID", "AF", "DP", "TA", "AL", "CL", "CCF", "MS", "SBSCTX", "IDCTX", "HPR", "MHR"]: #Info tags
             if k in info_dict:
                 new_info.append(f"{k}={info_dict[k]}")
         new_info_column.append(";".join(new_info))
@@ -1657,10 +1666,21 @@ def availTumors(default_tumors_f:list[str]=default_tumors):
               default=None,
               show_default=False,
               help="Subclones of each donor: comma separated fractions of tumor cells that belong only to each subclone (C1, C2...) at the end of the simulation, optionally followed by ':' and the parent clone (e.g. 0.4,0.2:C1,0.3:C0). The rest of the cells belong to the truncal clone (C0). Use 0 for no subclones. Default is a random tree for each donor. Check the README for more details")
+@click.option("--AF-noise/--no-AF-noise", "afNoise",
+              is_flag=True,
+              required=False,
+              default=True,
+              show_default=True,
+              help="Add sequencing noise to the AF (reads sampled with '--depth' coverage) when simulating CNA-SV events. If not, the AF is the expected value from the copy number and clone structure")
+@click.option("--depth", "depth",
+              type=click.IntRange(min=1),
+              default=60,
+              show_default=True,
+              help="Mean sequencing depth used to add noise to the AF")
 @click.version_option(version=VERSION,
                       package_name="OncoGAN",
                       prog_name="OncoGAN")
-def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19, simulateMuts, simulateCNA_SV, savePlots, clones):
+def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19, simulateMuts, simulateCNA_SV, savePlots, clones, afNoise, depth):
 
     """
     Command to simulate mutations (VCF), CNAs and SVs for different tumor types using a Flow-Matching Diffusion model
@@ -1758,7 +1778,7 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
 
             if simulateMuts:
                 case_nit:float = nit_list[idx]
-                case_vcf, case_event_history = update_vafs_cna(case_vcf, case_sv, case_clones, case_nit, sex[idx], hg19)
+                case_vcf, case_event_history = update_vafs_cna(case_vcf, case_sv, case_clones, case_nit, sex[idx], hg19, depth if afNoise else None)
         
         # Write the outputs
         if simulateMuts and simulateCNA_SV:
@@ -1770,7 +1790,11 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
                 out.write(f"##sex={sex[idx]}\n")
                 out.write(f"##purity={1 - nit_list[idx]:.2f}\n")
                 out.write('##INFO=<ID=MUTID,Number=A,Type=Integer,Description="Mutation ID">\n')
-                out.write('##INFO=<ID=AF,Number=A,Type=Float,Description="Expected allele frequency given the purity, the copy number and the cell fraction of each clone (without sampling noise)">\n')
+                if afNoise:
+                    out.write('##INFO=<ID=AF,Number=A,Type=Float,Description="Allele frequency sampled from DP reads, given the expected one from the purity, the copy number and the cell fraction of each clone">\n')
+                    out.write('##INFO=<ID=DP,Number=A,Type=Integer,Description="Simulated sequencing depth at the mutation position">\n')
+                else:
+                    out.write('##INFO=<ID=AF,Number=A,Type=Float,Description="Expected allele frequency given the purity, the copy number and the cell fraction of each clone (without sampling noise)">\n')
                 out.write('##INFO=<ID=TA,Number=A,Type=Integer,Description="Total number of alleles at the mutation position in the clone where the mutation appeared (CL)">\n')
                 out.write('##INFO=<ID=AL,Number=.,Type=String,Description="Alleles carrying the mutation in the clone where it appeared (CL). H1 and H2 are the parental haplotypes, and each _dup<event_id> suffix is a copy made by that event in the _sv.tsv file">\n')
                 out.write('##INFO=<ID=CL,Number=A,Type=String,Description="Clone where the mutation appeared (_clones.tsv). The mutation is present in this clone and all its subclones">\n')
