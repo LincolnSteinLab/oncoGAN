@@ -1323,10 +1323,8 @@ def simulate_clone_tree(cna_config:dict, clone_structure:list[tuple[float, str|N
 
     """
     Function to simulate the clonal tree of a donor. C0 is the truncal clone (most recent common ancestor of all tumor cells) and the root of the tree,
-    and each subclone descends from C0 or from a previous subclone. For each clone it returns:
-        - Distance: number of CNA/SV events in the branch leading to the clone (SimChA tree mode)
-        - Share: fraction of the donor mutations that appear in that branch (same as for the events, as a molecular clock)
-        - CCF: cancer cell fraction, the fraction of tumor cells that descend from the clone
+    and each subclone descends from C0 or from a previous subclone (subclones appear in order: C1, C2...). For each clone it returns its parent and
+    its CCF (cancer cell fraction, the fraction of tumor cells that descend from the clone).
     If clone_structure is given (--clones option or template), each subclone has the fraction of tumor cells that belong only to it at the end of the simulation
     (excluding its own subclones) and optionally its parent, and the rest of the cells belong to C0. Otherwise, the number of subclones and their CCFs are random
     """
@@ -1361,25 +1359,78 @@ def simulate_clone_tree(cna_config:dict, clone_structure:list[tuple[float, str|N
             clone['CCF'] = round(clone['CCF'], 3)
     clone_tree:pd.DataFrame = pd.DataFrame(clones)
 
-    # Branch lengths: most of the mutations are truncal, and the rest are split among the subclones
-    truncal_share:float = random.uniform(0.5, 0.9) if clone_tree.shape[0] > 1 else 1.0
-    subclone_shares:np.ndarray = np.random.dirichlet(np.ones(clone_tree.shape[0] - 1)) * (1 - truncal_share) if clone_tree.shape[0] > 1 else np.array([])
-    clone_tree['Share'] = [truncal_share] + subclone_shares.tolist()
+    return clone_tree[['ID', 'ParentID', 'CCF']]
+
+def simulate_clone_timeline(clone_tree:pd.DataFrame, cna_config:dict) -> tuple[pd.DataFrame, pd.DataFrame]:
+
+    """
+    Function to simulate when each subclone appears and how many events (mutations and CNA/SV events) happen in each part of the tree.
+    The lineage of each clone is split in segments by the appearance of its subclones: the events of a segment are carried by the clone
+    and by the subclones that appear after that segment (and their descendants). After a subclone appears, its parent keeps evolving
+    and its new events are only carried by the parent and the next subclones. Segments are the branches of the SimChA tree. It returns:
+        - clone_tree with the number of CNA/SV events (Distance) and the fraction of mutations (Share) of each clone (sum of its segments)
+        - segments: Segment, Clone, ParentSegment, Start and End (global time), Clones (clones that carry its events), Share and Distance
+    """
+
+    clone_ids:list[str] = clone_tree['ID'].tolist()
+    parent_of:dict = dict(zip(clone_tree['ID'], clone_tree['ParentID']))
+    children_of:dict = {clone_id: [c for c in clone_ids if parent_of[c] == clone_id and c != clone_id] for clone_id in clone_ids}
+
+    def descendants(clone_id:str) -> list[str]:
+        return [d for child in children_of[clone_id] for d in [child] + descendants(child)]
+
+    # Fraction of tumor cells that belong only to each clone (not to its subclones)
+    fraction:dict = {clone.ID: clone.CCF - clone_tree.loc[clone_tree['ID'].isin(children_of[clone.ID]), 'CCF'].sum() for clone in clone_tree.itertuples()}
+
+    # Time of appearance of each subclone. The truncal segment ends when C1 appears (time 0), the next subclones appear in order at random times, and the tumor is sampled at time 1
+    appearance:dict = dict(zip(clone_ids[1:], [0.0] + sorted(random.uniform(0, 1) for _ in range(len(clone_ids) - 2))))
+
+    segments:list[dict] = []
+    for clone_id in clone_ids:
+        children:list[str] = sorted(children_of[clone_id], key=lambda c: appearance[c])
+        start:float = appearance.get(clone_id, 0.0)
+        for k, end in enumerate([appearance[c] for c in children] + [1.0]):
+            # The first segment of a subclone starts at the end of the parent segment where it appeared
+            if k > 0:
+                parent_segment:str = f"{clone_id}_{k-1}"
+            elif clone_id == 'C0':
+                parent_segment:str = 'N'
+            else:
+                parent_segment:str = f"{parent_of[clone_id]}_{sorted(children_of[parent_of[clone_id]], key=lambda c: appearance[c]).index(clone_id)}"
+            carriers:list[str] = [clone_id] + [d for child in children[k:] for d in [child] + descendants(child)]
+            segments.append({'Segment': f"{clone_id}_{k}", 'Clone': clone_id, 'ParentSegment': parent_segment, 'Start': start, 'End': end, 'Clones': carriers})
+            start = end
+    segments_df:pd.DataFrame = pd.DataFrame(segments)
+
+    # Molecular clock: the number of events of a segment is proportional to its length. Segments only carried by clones without cells at the end (fraction 0) are not sampled
+    weight:pd.Series = (segments_df['End'] - segments_df['Start']) * [sum(fraction[c] for c in carriers) > 0 for carriers in segments_df['Clones']]
+    # The truncal segment (C0_0) has most of the mutations
+    truncal_share:float = random.uniform(0.5, 0.9) if len(clone_ids) > 1 else 1.0
+    if len(clone_ids) > 1:
+        subclonal_length:float = weight[1:].sum()
+        segments_df.loc[0, 'Start'] = -truncal_share / (1 - truncal_share) * subclonal_length
+        weight[0] = -segments_df.loc[0, 'Start']
+    segments_df['Share'] = weight / weight.sum()
 
     # Number of truncal events, sampled as SimChA does in the repeats mode (Gamma distribution with the config mean and shape). The configs were fitted to bulk (mostly clonal) profiles,
-    # so the truncal clone keeps the whole number and the subclonal events are added in the same proportion as their mutations
+    # so the truncal segment keeps the whole number and the rest of the events are added in the same proportion as the mutations
     rate_mean:float = cna_config['SimParams']['RateMean']
     rate_shape:float = cna_config['SimParams'].get('RateShape', 1.0)
     n_truncal:int = max(1, round(np.random.gamma(rate_shape, rate_mean / rate_shape)))
-    clone_tree['Distance'] = (clone_tree['Share'] / truncal_share * n_truncal).round().astype(int)
-    clone_tree.loc[0, 'Distance'] = n_truncal
+    segments_df['Distance'] = (segments_df['Share'] / truncal_share * n_truncal).round().astype(int)
+    segments_df.loc[0, 'Distance'] = n_truncal
 
-    return clone_tree[['ID', 'ParentID', 'Distance', 'Share', 'CCF']]
+    # Events and mutations of each clone
+    clone_tree = clone_tree.copy()
+    clone_tree['Distance'] = [int(segments_df.loc[segments_df['Clone'] == clone_id, 'Distance'].sum()) for clone_id in clone_ids]
+    clone_tree['Share'] = [segments_df.loc[segments_df['Clone'] == clone_id, 'Share'].sum() for clone_id in clone_ids]
 
-def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:bool, prefix_list_f:tuple[str, ...], clone_list_f:tuple[list|None, ...]) -> tuple[dict, dict, dict]:
+    return (clone_tree[['ID', 'ParentID', 'Distance', 'Share', 'CCF']], segments_df)
+
+def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:bool, prefix_list_f:tuple[str, ...], clone_list_f:tuple[list|None, ...]) -> tuple[dict, dict, dict, dict]:
 
     """
-    Function to simulate the clonal tree, and the CNA and SV profiles of each clone for each donor based on SimChA tool (tree mode)
+    Function to simulate the clonal tree, and the CNA and SV profiles of each clone for each donor based on SimChA tool (tree mode). The branches of the SimChA tree are the segments of the clone lineages
     """
 
     # Number of simple inversions and translocations per donor in PCAWG (pan-cancer, not enough data to do it by tumor type)
@@ -1388,6 +1439,7 @@ def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:
     cna:dict = {}
     sv:dict = {}
     clones:dict = {}
+    segments:dict = {}
     for idx, (tumor,sex) in enumerate(zip(tumor_list_f, sex_f)):
         # Create a temp directory to save SimChA results for each donor
         with tempfile.TemporaryDirectory(prefix=f"simcha{idx}_") as tmp_donor_results_dir:
@@ -1407,18 +1459,18 @@ def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:
             donor_inv_tra:pd.Series = inv_tra_counts.sample(n=1).iloc[0]
             cna_config = add_inv_tra_events(cna_config, int(donor_inv_tra['n_inv']), int(donor_inv_tra['n_tra']))
 
-            # Simulate the clonal tree and run SimChA in tree mode (each clone starts from the karyotype of its parent). Try again with a new seed and tree if it fails
+            # Simulate the clonal tree and its timeline, and run SimChA in tree mode (each segment starts from the karyotype of the previous one). Try again with a new seed and tree if it fails
             for _ in range(5):
                 cna_config['SimParams']['Seed'] = random.randint(0, 2**31 - 1)
                 clone_tree:pd.DataFrame = simulate_clone_tree(cna_config, clone_list_f[idx])
+                clone_tree, clone_segments = simulate_clone_timeline(clone_tree, cna_config)
 
                 # Save the config and the tree in the temp directory
                 cna_donor_config_json:str = f'{tmp_donor_results_dir}/simcha{idx}_config.json'
                 with open(cna_donor_config_json, 'w') as f:
                     json.dump(cna_config, f)
                 # SimChA simulates the children of the root from the germline karyotype (not from the root one), so the root of the SimChA tree is the normal genome (N, without events)
-                simcha_tree:pd.DataFrame = clone_tree[['ID', 'ParentID', 'Distance']].copy()
-                simcha_tree.loc[simcha_tree['ID'] == 'C0', 'ParentID'] = 'N'
+                simcha_tree:pd.DataFrame = clone_segments[['Segment', 'ParentSegment', 'Distance']].set_axis(['ID', 'ParentID', 'Distance'], axis=1)
                 simcha_tree = pd.concat([pd.DataFrame([{'ID': 'N', 'ParentID': 'N', 'Distance': 0}]), simcha_tree], ignore_index=True)
                 clone_tree_tsv:str = f'{tmp_donor_results_dir}/simcha{idx}_tree.tsv'
                 simcha_tree.to_csv(clone_tree_tsv, sep='\t', index=False)
@@ -1438,13 +1490,18 @@ def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:
             else:
                 raise RuntimeError(f"SimChA failed for donor {prefix_list_f[idx]}: {(command_logs.stdout + command_logs.stderr)[-500:]}")
 
-            # Load results (SimChA sample_id is the clone, and the normal genome is not needed)
+            # Load results (SimChA sample_id is the segment). The final karyotype of each clone is the one of its last segment
+            last_segment:dict = clone_segments.groupby('Clone')['Segment'].last().to_dict()
             donor_cna:pd.DataFrame = pd.read_csv(f'{tmp_donor_results_dir}/copynumbers.tsv', sep='\t').drop(columns=['n_snvs'])
-            donor_cna = donor_cna[donor_cna['sample_id'] != 'N'].rename(columns={'sample_id': 'clone'})
+            donor_cna = donor_cna[donor_cna['sample_id'].isin(last_segment.values())]
+            donor_cna['sample_id'] = donor_cna['sample_id'].map({segment: clone_id for clone_id, segment in last_segment.items()})
+            donor_cna = donor_cna.rename(columns={'sample_id': 'clone'})
             donor_cna.insert(0, 'sample_id', prefix_list_f[idx])
             donor_cna['tumor'] = tumor
+            # Each event is carried by the clones of its segment (the segment is only used to annotate the mutations, and it is not saved)
             donor_sv:pd.DataFrame = pd.read_csv(f'{tmp_donor_results_dir}/events.tsv', sep='\t')
-            donor_sv = donor_sv.rename(columns={'sample_id': 'clone'})
+            donor_sv = donor_sv.rename(columns={'sample_id': 'segment'})
+            donor_sv.insert(0, 'clone', donor_sv['segment'].map(dict(zip(clone_segments['Segment'], clone_segments['Clones'].str.join(',')))))
             donor_sv.insert(0, 'sample_id', prefix_list_f[idx])
             # SimChA depth is only unique within a lineage (sibling clones share depths), so each event gets a unique ID
             donor_sv.insert(2, 'event_id', range(1, donor_sv.shape[0] + 1))
@@ -1454,53 +1511,70 @@ def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:
             cna[idx] = donor_cna
             sv[idx] = donor_sv
             clones[idx] = clone_tree
+            segments[idx] = clone_segments
 
-    return (cna, sv, clones)
+    return (cna, sv, clones, segments)
 
-def update_vafs_cna(vcf_f:pd.DataFrame, events:pd.DataFrame, clone_tree:pd.DataFrame, nit_f:float, sex_f:str, hg19:bool, depth:int|None=None) -> tuple[pd.DataFrame, pd.DataFrame]:
+def update_vafs_cna(vcf_f:pd.DataFrame, events:pd.DataFrame, clone_tree:pd.DataFrame, segments:pd.DataFrame, nit_f:float, sex_f:str, hg19:bool, depth:int|None=None) -> tuple[pd.DataFrame, pd.DataFrame]:
 
     """
-    Function to assign each mutation to a clone and compute its VAF regarding the CNA events and the clonal composition of the tumor.
+    Function to assign each mutation to a segment of the clonal tree and compute its VAF regarding the CNA events and the clonal composition of the tumor.
     If depth is given, the AF is sampled from the reads (binomial noise) instead of using the expected value
     """
 
-    # Assign each mutation to the clone (branch of the tree) where it appears. Driver mutations are truncal
+    # Assign each mutation to the segment (part of a clone lineage) where it appears. Driver mutations are truncal
     is_driver:pd.Series = vcf_f['INFO'].str.contains('MS=driver_')
-    mut_clone:pd.Series = pd.Series(random.choices(clone_tree['ID'].tolist(), weights=clone_tree['Share'].tolist(), k=vcf_f.shape[0]), index=vcf_f.index)
-    mut_clone[is_driver] = clone_tree['ID'].iloc[0]
+    mut_segment:pd.Series = pd.Series(random.choices(segments['Segment'].tolist(), weights=segments['Share'].tolist(), k=vcf_f.shape[0]), index=vcf_f.index)
+    mut_segment[is_driver] = segments['Segment'].iloc[0]
+    segment_info:pd.DataFrame = segments.set_index('Segment')
 
-    # Build the genome of each clone. Clones are sorted so parents come before their subclones, and each clone starts from the final genome of its parent
+    # Global timeline: each event happens at a random time within its segment (CNA events keep the SimChA order), and driver mutations happen first
+    timeline:list[dict] = []
+    for seg in segments.itertuples():
+        seg_events:pd.DataFrame = events[events['segment'] == seg.Segment]
+        for event_idx, time in zip(seg_events.index, sorted(random.uniform(seg.Start, seg.End) for _ in range(seg_events.shape[0]))):
+            timeline.append({'time': time, 'event': 'cna', 'idx': event_idx, 'segment': seg.Segment})
+        # Appearance of each subclone (start of its first segment)
+        if seg.Clone != 'C0' and seg.Segment == f"{seg.Clone}_0":
+            timeline.append({'time': seg.Start, 'event': 'clone', 'idx': seg.Clone, 'segment': seg.ParentSegment})
+    for mut_id, segment in mut_segment.items():
+        time:float = segment_info.loc[segment, 'Start'] if is_driver[mut_id] else random.uniform(segment_info.loc[segment, 'Start'], segment_info.loc[segment, 'End'])
+        timeline.append({'time': time, 'event': 'mutation', 'idx': mut_id, 'segment': segment})
+    timeline = sorted(timeline, key=lambda event: event['time'])
+
+    # Genome of each segment: it starts from the final genome of the previous segment (or the germline genome for the truncal one)
     genomes:dict = {}
+    def segment_genome(segment:str) -> TumorGenome:
+        if segment not in genomes:
+            parent_segment:str = segment_info.loc[segment, 'ParentSegment']
+            if parent_segment == 'N':
+                # The chromosome sizes must be the same ones used to simulate the CNAs
+                genomes[segment] = TumorGenome(f"/oncoGAN/models/simcha/data/{'hg19' if hg19 else 'hg38'}/chromosomes.tsv", sex_f)
+            else:
+                genomes[segment] = copy.deepcopy(segment_genome(parent_segment))
+        return genomes[segment]
+
+    # Apply the events in order. A segment genome is created when its first event happens, after all the events of the previous segment
     history:list[dict] = []
     mut_positions:dict = vcf_f[['#CHROM', 'POS']].to_dict('index')
-    for clone in clone_tree.itertuples():
-        if clone.ID == clone.ParentID:
-            # The chromosome sizes must be the same ones used to simulate the CNAs
-            genome:TumorGenome = TumorGenome(f"/oncoGAN/models/simcha/data/{'hg19' if hg19 else 'hg38'}/chromosomes.tsv", sex_f)
+    for time_i, event in enumerate(timeline):
+        if event['event'] == 'clone':
+            parent:str = segment_info.loc[f"{event['idx']}_0", 'ParentSegment'].rsplit('_', 1)[0]
+            history.append({'event_time': time_i, 'event': 'clone', 'event_id': event['idx'], 'clone': f"{parent}>{event['idx']}"})
+            continue
+        genome:TumorGenome = segment_genome(event['segment'])
+        if event['event'] == 'cna':
+            genome.apply_cna(events.loc[event['idx']])
+            event_id:int = events.loc[event['idx'], 'event_id']
         else:
-            genome:TumorGenome = copy.deepcopy(genomes[clone.ParentID])
-
-        # History of the clone: its mutations are randomly distributed along its CNA events, which keep their order
-        clone_events:pd.DataFrame = events[events['clone'] == clone.ID]
-        clone_muts:list[int] = random.sample(mut_clone[mut_clone == clone.ID].index.tolist(), int((mut_clone == clone.ID).sum()))
-        n_steps:int = clone_events.shape[0] + len(clone_muts)
-        # Driver mutations happen first, before any CNA event
-        clone_drivers:list[int] = [mut_id for mut_id in clone_muts if is_driver[mut_id]]
-        clone_muts = clone_drivers + [mut_id for mut_id in clone_muts if not is_driver[mut_id]]
-        cna_times:set = set(random.sample(range(len(clone_drivers), n_steps), clone_events.shape[0]))
-        cna_order = iter(clone_events.index)
-        mut_order = iter(clone_muts)
-        for time_i in range(n_steps):
-            if time_i in cna_times:
-                event_idx:int = next(cna_order)
-                genome.apply_cna(events.loc[event_idx])
-                history.append({'clone': clone.ID, 'event_time': time_i, 'event': 'cna', 'event_id': events.loc[event_idx, 'event_id']})
-            else:
-                mut_id:int = next(mut_order)
-                genome.assign_mutation(mut_id, mut_positions[mut_id]['#CHROM'], int(mut_positions[mut_id]['POS']))
-                history.append({'clone': clone.ID, 'event_time': time_i, 'event': 'mutation', 'event_id': mut_id})
-        genomes[clone.ID] = genome
+            genome.assign_mutation(event['idx'], mut_positions[event['idx']]['#CHROM'], int(mut_positions[event['idx']]['POS']))
+            event_id:int = event['idx']
+        history.append({'event_time': time_i, 'event': event['event'], 'event_id': event_id, 'clone': ','.join(segment_info.loc[event['segment'], 'Clones'])})
     history_df:pd.DataFrame = pd.DataFrame(history)
+
+    # Final genome of each clone (its last segment)
+    last_segment:dict = segments.groupby('Clone')['Segment'].last().to_dict()
+    clone_genomes:dict = {clone_id: segment_genome(last_segment[clone_id]) for clone_id in clone_tree['ID']}
 
     # Fraction of tumor cells that belong to each clone and not to its subclones
     cell_fraction:dict = {clone.ID: clone.CCF - clone_tree.loc[(clone_tree['ParentID'] == clone.ID) & (clone_tree['ID'] != clone.ID), 'CCF'].sum() for clone in clone_tree.itertuples()}
@@ -1520,7 +1594,7 @@ def update_vafs_cna(vcf_f:pd.DataFrame, events:pd.DataFrame, clone_tree:pd.DataF
         mut_copies:float = 0.0
         tumor_copies:float = 0.0
         mut_ccf:float = 0.0
-        for clone_id, genome in genomes.items():
+        for clone_id, genome in clone_genomes.items():
             cn_clone, alleles_clone = genome.annotate_mutation(mut.Index, chrom, int(mut.POS))
             mut_copies += cell_fraction[clone_id] * len(alleles_clone)
             tumor_copies += cell_fraction[clone_id] * cn_clone
@@ -1529,8 +1603,13 @@ def update_vafs_cna(vcf_f:pd.DataFrame, events:pd.DataFrame, clone_tree:pd.DataF
         total_copies:float = normal_cn * nit_f + tumor_copies * purity
         m_vaf:float = mut_copies * purity / total_copies if total_copies > 0 else 0.0
 
-        # Copy number and alleles in the clone where the mutation appeared
-        cn_total, alleles = genomes[mut_clone[mut.Index]].annotate_mutation(mut.Index, chrom, int(mut.POS))
+        # Copy number and alleles in each clone that inherited the mutation ('.' if it was lost)
+        clone_cn:list[str] = []
+        clone_alleles:list[str] = []
+        for clone_id in segment_info.loc[mut_segment[mut.Index], 'Clones']:
+            cn_clone, alleles_clone = clone_genomes[clone_id].annotate_mutation(mut.Index, chrom, int(mut.POS))
+            clone_cn.append(f"{clone_id}:{cn_clone}")
+            clone_alleles.append(f"{clone_id}:{'|'.join(alleles_clone) if alleles_clone else '.'}")
 
         # Update INFO field in the VCF
         info_dict:dict = {}
@@ -1546,13 +1625,12 @@ def update_vafs_cna(vcf_f:pd.DataFrame, events:pd.DataFrame, clone_tree:pd.DataF
             # At least one read supports each mutation, so the simulated number of mutations doesn't change
             info_dict['AF'] = str(round(max(1, alt_reads) / mut_depth, 3))
             info_dict['DP'] = str(mut_depth)
-        info_dict['TA'] = str(cn_total)
-        info_dict['AL'] = ",".join(alleles) if alleles else "."
-        info_dict['CL'] = mut_clone[mut.Index]
+        info_dict['TA'] = ",".join(clone_cn)
+        info_dict['AL'] = ",".join(clone_alleles)
         info_dict['CCF'] = str(round(mut_ccf, 3))
         
         new_info = []
-        for k in ["MUTID", "AF", "DP", "TA", "AL", "CL", "CCF", "MS", "SBSCTX", "IDCTX", "HPR", "MHR"]: #Info tags
+        for k in ["MUTID", "AF", "DP", "TA", "AL", "CCF", "MS", "SBSCTX", "IDCTX", "HPR", "MHR"]: #Info tags
             if k in info_dict:
                 new_info.append(f"{k}={info_dict[k]}")
         new_info_column.append(";".join(new_info))
@@ -1749,7 +1827,7 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
             
     if simulateCNA_SV:
         # Simulate CNA and SV profiles
-        cna_profile, sv_profile, clone_trees = simulate_cna_sv_profile(counts_tumor_tag, sex, hg19, prefix_list, clone_list)
+        cna_profile, sv_profile, clone_trees, clone_segments = simulate_cna_sv_profile(counts_tumor_tag, sex, hg19, prefix_list, clone_list)
 
     # Assemble one donor at a time
     for idx, case_tumor in tqdm(enumerate(counts_tumor_tag), desc = "Donors"):
@@ -1775,10 +1853,11 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
             case_cna:pd.DataFrame = cna_profile[idx]
             case_sv:pd.DataFrame = sv_profile[idx]
             case_clones:pd.DataFrame = clone_trees[idx]
+            case_segments:pd.DataFrame = clone_segments[idx]
 
             if simulateMuts:
                 case_nit:float = nit_list[idx]
-                case_vcf, case_event_history = update_vafs_cna(case_vcf, case_sv, case_clones, case_nit, sex[idx], hg19, depth if afNoise else None)
+                case_vcf, case_event_history = update_vafs_cna(case_vcf, case_sv, case_clones, case_segments, case_nit, sex[idx], hg19, depth if afNoise else None)
         
         # Write the outputs
         if simulateMuts and simulateCNA_SV:
@@ -1795,10 +1874,9 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
                     out.write('##INFO=<ID=DP,Number=A,Type=Integer,Description="Simulated sequencing depth at the mutation position">\n')
                 else:
                     out.write('##INFO=<ID=AF,Number=A,Type=Float,Description="Expected allele frequency given the purity, the copy number and the cell fraction of each clone (without sampling noise)">\n')
-                out.write('##INFO=<ID=TA,Number=A,Type=Integer,Description="Total number of alleles at the mutation position in the clone where the mutation appeared (CL)">\n')
-                out.write('##INFO=<ID=AL,Number=.,Type=String,Description="Alleles carrying the mutation in the clone where it appeared (CL). H1 and H2 are the parental haplotypes, and each _dup<event_id> suffix is a copy made by that event in the _sv.tsv file">\n')
-                out.write('##INFO=<ID=CL,Number=A,Type=String,Description="Clone where the mutation appeared (_clones.tsv). The mutation is present in this clone and all its subclones">\n')
-                out.write('##INFO=<ID=CCF,Number=A,Type=Float,Description="Cancer cell fraction: fraction of tumor cells carrying the mutation (clone where it appeared and its subclones, excluding those where it was lost)">\n')
+                out.write('##INFO=<ID=TA,Number=.,Type=String,Description="Total number of alleles at the mutation position in each clone that inherited the mutation (clone:alleles)">\n')
+                out.write('##INFO=<ID=AL,Number=.,Type=String,Description="Alleles carrying the mutation in each clone that inherited it (clone:alleles separated by |, or clone:. if the mutation was lost in that clone). H1 and H2 are the parental haplotypes, and each _dup<event_id> suffix is a copy made by that event in the _sv.tsv file">\n')
+                out.write('##INFO=<ID=CCF,Number=A,Type=Float,Description="Cancer cell fraction: fraction of tumor cells carrying the mutation (clones that inherited it, excluding those where it was lost)">\n')
                 out.write('##INFO=<ID=MS,Number=A,Type=String,Description="Mutation type or mutational signature assigned to each mutation. Available options are: SBS (single base substitution signature), DNP (dinucleotide polymorphism), TNP (trinucleotide polymorphism), ID (indel signature) and driver_* (driver mutation sampled from real donors)">\n')
                 out.write('##INFO=<ID=SBSCTX,Number=A,Type=String,Description="SBS96 context">\n')
                 out.write('##INFO=<ID=IDCTX,Number=A,Type=String,Description="Indel context">\n')
@@ -1806,7 +1884,7 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
                 out.write('##INFO=<ID=MHR,Number=A,Type=String,Description="Microhomology reference">\n')
             case_vcf.to_csv(f"{output}.vcf", sep="\t", index=False, mode = "a")
             case_cna.to_csv(f"{output}_cna.tsv", sep="\t", index=False)
-            case_sv.to_csv(f"{output}_sv.tsv", sep="\t", index=False)
+            case_sv.drop(columns=['segment']).to_csv(f"{output}_sv.tsv", sep="\t", index=False)
             case_clones.to_csv(f"{output}_clones.tsv", sep="\t", index=False)
             case_event_history.to_csv(f"{output}_events_order.tsv", sep="\t", index=False)
         elif simulateMuts and not simulateCNA_SV:
@@ -1827,7 +1905,7 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
             case_vcf.to_csv(f"{output}.vcf", sep="\t", index=False, mode = "a")
         elif not simulateMuts and simulateCNA_SV:
             case_cna.to_csv(f"{output}_cna.tsv", sep="\t", index=False)
-            case_sv.to_csv(f"{output}_sv.tsv", sep="\t", index=False)
+            case_sv.drop(columns=['segment']).to_csv(f"{output}_sv.tsv", sep="\t", index=False)
             case_clones.to_csv(f"{output}_clones.tsv", sep="\t", index=False)
         
         # Plot CNA profile
