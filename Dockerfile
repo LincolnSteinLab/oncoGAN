@@ -56,6 +56,8 @@ FROM mambaorg/micromamba:2.5-debian13-slim
 ENV MPLCONFIGDIR="/tmp"
 ENV R_LIBS_USER="/opt/R/lib/R/site-library"
 ENV PATH="${PATH}:/oncoGAN"
+# Caches (micromamba, fontconfig...) go to /tmp, so they are not written in the user directory mounted in /home
+ENV XDG_CACHE_HOME="/tmp/.cache"
 
 # Runtime dependencies only
 USER root
@@ -74,6 +76,6 @@ COPY --chmod=777 --chown=$MAMBA_USER:$MAMBA_USER src/ /oncoGAN/src/
 COPY --chmod=777 --chown=$MAMBA_USER:$MAMBA_USER models/ /oncoGAN/models/
 COPY --from=builder --chown=$MAMBA_USER:$MAMBA_USER /opt/simcha/ /oncoGAN/models/simcha/publish/
 
-# Entrypoint
-WORKDIR /home/run
+# Entrypoint. The working directory is the one mounted by the user (-v $(pwd):/home), so the results are saved there by default
+WORKDIR /home
 ENTRYPOINT ["/usr/local/bin/_entrypoint.sh", "python", "/oncoGAN/src/launcher.py"]
