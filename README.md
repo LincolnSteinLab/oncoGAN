@@ -141,14 +141,21 @@ vcfGANerator --help
 #  --mut / --no-mut        Simulate mutations  [default: mut]
 #  --CNA-SV / --no-CNA-SV  Simulate CNA and SV events  [default: CNA-SV]
 #  --plots / --no-plots    Save plots  [default: plots]
-#  --clones TEXT           Subclones of each donor: comma separated fractions
-#                          of tumor cells that belong only to each subclone
-#                          (C1, C2...) at the end of the simulation, optionally
-#                          followed by ':' and the parent clone (e.g.
-#                          0.4,0.2:C1,0.3:C0). The rest of the cells belong to
-#                          the truncal clone (C0). Use 0 for no subclones.
-#                          Default is a random tree for each donor. Check the
-#                          README for more details
+#  --clones TEXT           Subclones of each donor: comma separated
+#                          '<parent>><clone>:<fraction>' values (e.g.
+#                          'C0>C1:0.4,C1>C2:0.2'), where fraction is the
+#                          fraction of tumor cells that belong only to that
+#                          subclone at the end of the simulation. Subclones
+#                          must be defined in order (C1, C2...), and the parent
+#                          is optional ('C1:0.4' descends from a random
+#                          previous clone). The rest of the cells belong to the
+#                          truncal clone (C0). Use 0 for no subclones. Default
+#                          is a random tree for each donor. Quote the value,
+#                          since '>' is a shell redirection. Check the README
+#                          for more details
+#  --simcha / --no-simcha  Save the SimChA inputs (config and clonal tree) and
+#                          results of each donor in a '_simcha' directory
+#                          [default: no-simcha]
 #  --AF-noise / --no-AF-noise
 #                          Add sequencing noise to the AF (reads sampled with
 #                          '--depth' coverage) when simulating CNA-SV events.
@@ -196,24 +203,25 @@ For singularity, the `-H` (for `/home`) and `-B` (for other directories) options
 
 When CNA-SV events are simulated, each donor has a clonal tree. `C0` is the truncal clone: all the tumor cells descend from it, so the mutations and CNA-SV events that happen before the first subclone appears are present in every tumor cell. Subclones (`C1`, `C2`...) appear in order and descend from `C0` or from a previous subclone. A subclone inherits all the events that happened in its parent before it appeared, and then adds its own ones. The parent keeps evolving after the subclone appears, so its new events are only carried by the parent cells (and by the subclones that appear later from it). By default, each donor gets a random tree (0-3 subclones). The `--clones` option defines the tree for all the donors:
 
-- Each comma separated value is a subclone, in order: the first one is `C1`, the second one `C2`, and so on.
-- The number is the fraction of tumor cells that belong **only** to that subclone at the end of the simulation, without counting the cells of its own subclones. The cells left (1 minus the sum of all values) belong only to `C0`. The sum can't be higher than 1.
-- Optionally, `:` and a clone name define the parent of the subclone (e.g. `0.3:C1`). The parent must be `C0` or a previous subclone. If the parent is not defined, it is chosen at random among the previous clones.
+- Each comma separated value defines one subclone with the format `<parent>><clone>:<fraction>`, the same notation used in the outputs (`C0>C1` for the appearance of `C1` from `C0`, and `C1:<value>` for a value of `C1`). For example, `C0>C1:0.3` defines the subclone `C1`, which descends from `C0` and has 30% of the tumor cells.
+- Subclones must be defined in order: `C1` first, then `C2`, and so on. The parent must be `C0` or a previous subclone. The parent is optional: `C1:0.3` descends from a random previous clone.
+- The fraction is the fraction of tumor cells that belong **only** to that subclone at the end of the simulation, without counting the cells of its own subclones. The cells left (1 minus the sum of all fractions) belong only to `C0`. The sum can't be higher than 1.
 - `--clones 0` simulates tumors without subclones.
+- Quote the value in the command line (e.g. `--clones 'C0>C1:0.3,C1>C2:0.5'`), since `>` is a shell redirection.
 
 The cancer cell fraction (CCF) of a clone is the fraction of tumor cells that descend from it: its own cells plus the cells of all its subclones. The CCF of a mutation is the sum of the cells of all the clones that carry it: the clone where it appeared and the subclones that appeared after it (unless a later CNA event removes it in some of them).
 
 | `--clones` | Tree | Cells only in each clone | CCF of each clone |
 |---|---|---|---|
 | `0` | `C0` | C0: 1 | C0: 1 |
-| `0.3` | `C0 → C1` | C0: 0.7, C1: 0.3 | C0: 1, C1: 0.3 |
-| `0.4:C0,0.3:C0` | `C0 → C1` and `C0 → C2` (branching) | C0: 0.3, C1: 0.4, C2: 0.3 | C0: 1, C1: 0.4, C2: 0.3 |
-| `0.3:C0,0.5:C1` | `C0 → C1 → C2` (linear) | C0: 0.2, C1: 0.3, C2: 0.5 | C0: 1, C1: 0.8, C2: 0.5 |
-| `0.2,0.3:C1,0.1` | `C0 → C1 → C2` and `C3` under a random clone | C0: 0.4, C1: 0.2, C2: 0.3, C3: 0.1 | depends on the parent of `C3` |
+| `C0>C1:0.3` | `C0 → C1` | C0: 0.7, C1: 0.3 | C0: 1, C1: 0.3 |
+| `C0>C1:0.4,C0>C2:0.3` | `C0 → C1` and `C0 → C2` (branching) | C0: 0.3, C1: 0.4, C2: 0.3 | C0: 1, C1: 0.4, C2: 0.3 |
+| `C0>C1:0.3,C1>C2:0.5` | `C0 → C1 → C2` (linear) | C0: 0.2, C1: 0.3, C2: 0.5 | C0: 1, C1: 0.8, C2: 0.5 |
+| `C1:0.2,C1>C2:0.3,C3:0.1` | `C0 → C1 → C2` and `C3` under a random clone | C0: 0.4, C1: 0.2, C2: 0.3, C3: 0.1 | depends on the parent of `C3` |
 
-For example, in the linear tree (`0.3:C0,0.5:C1`), a mutation that appears in `C1` before `C2` appears is carried by the cells of `C1` and `C2` (CCF = 0.3 + 0.5 = 0.8). With a 100% pure tumor and two copies of the region, its expected AF is 0.8 / 2 = 0.4, while a truncal mutation has an AF of 0.5, a mutation of `C2` an AF of 0.25, and a mutation that appears in `C1` after `C2` appeared an AF of 0.3 / 2 = 0.15. In the branching tree (`0.4:C0,0.3:C0`), mutations of `C1` and `C2` are never in the same cell. When AF noise is added (`--AF-noise`, default), the AF is sampled around these expected values.
+For example, in the linear tree (`C0>C1:0.3,C1>C2:0.5`), a mutation that appears in `C1` before `C2` appears is carried by the cells of `C1` and `C2` (CCF = 0.3 + 0.5 = 0.8). With a 100% pure tumor and two copies of the region, its expected AF is 0.8 / 2 = 0.4, while a truncal mutation has an AF of 0.5, a mutation of `C2` an AF of 0.25, and a mutation that appears in `C1` after `C2` appeared an AF of 0.3 / 2 = 0.15. In the branching tree (`C0>C1:0.4,C0>C2:0.3`), mutations of `C1` and `C2` are never in the same cell. When AF noise is added (`--AF-noise`, default), the AF is sampled around these expected values.
 
-The time when each subclone appears is random, and the number of mutations and CNA-SV events in each part of the tree is proportional to its length (molecular clock), with most of them (50-90%) before the first subclone appears. Clones without cells of their own at the end (e.g. `C0` when the fractions sum 1) don't get new events after their last subclone appears. When using a [template](template_custom_simulation.csv), the `Clones` column defines a different tree for each donor with the same format. The value must be between quotes, since it contains commas (e.g. `"0.4,0.2:C1"`). Donors with an empty value use the `--clones` option, or a random tree if it's not provided.
+The time when each subclone appears is random, and the number of mutations and CNA-SV events in each part of the tree is proportional to its length (molecular clock), with most of them (50-90%) before the first subclone appears. Clones without cells of their own at the end (e.g. `C0` when the fractions sum 1) don't get new events after their last subclone appears. When using a [template](template_custom_simulation.csv), the `Clones` column defines a different tree for each donor with the same format. The value must be between quotes, since it contains commas (e.g. `"C0>C1:0.4,C1>C2:0.2"`). Donors with an empty value use the `--clones` option, or a random tree if it's not provided.
 
 The clonal tree is saved in the `_clones.tsv` file (`Distance`: number of CNA-SV events of the clone, `Share`: fraction of mutations of the clone, `CCF`: cancer cell fraction). Other outputs with clone information:
 

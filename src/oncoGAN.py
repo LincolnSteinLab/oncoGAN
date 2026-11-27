@@ -9,6 +9,7 @@ warnings.simplefilter(action='ignore', category=FutureWarning)
 import os
 import re
 import tempfile
+import shutil
 from time import time
 import click
 import pickle
@@ -71,8 +72,8 @@ default_cna_tumors:dict[str, list[str]] = {
 def parse_clones(clones:str) -> list[tuple[float, str|None]]:
 
     """
-    Parse the clone structure defined by the user (--clones option or 'Clones' column of the template). Each comma separated value is a subclone (C1, C2...)
-    with the fraction of tumor cells that belong only to it at the end of the simulation, and optionally its parent after ':' (e.g. 0.4,0.2:C1,0.3:C0).
+    Parse the clone structure defined by the user (--clones option or 'Clones' column of the template). Each comma separated value defines a subclone (C1, C2... in order)
+    and the fraction of tumor cells that belong only to it at the end of the simulation, optionally with its parent (e.g. C0>C1:0.4,C1>C2:0.2,C3:0.3).
     Subclones without parent descend from a random previous clone. '0' means no subclones
     """
 
@@ -82,15 +83,20 @@ def parse_clones(clones:str) -> list[tuple[float, str|None]]:
 
     structure:list[tuple[float, str|None]] = []
     for clone_i, value in enumerate(clones.split(','), start=1):
-        fraction_str, _, parent = value.partition(':')
+        # Format: <clone>:<fraction> or <parent>><clone>:<fraction>
+        name, separator, fraction_str = value.rpartition(':')
+        if not separator:
+            raise ValueError(f"Each subclone must be '<clone>:<fraction>' or '<parent>><clone>:<fraction>' (e.g. C0>C1:0.4,C1>C2:0.2), not '{value}' in '{clones}'")
+        parent, _, clone_id = name.upper().rpartition('>')
+        if clone_id != f"C{clone_i}":
+            raise ValueError(f"Subclones must be defined in order (C1, C2...): value {clone_i} must define C{clone_i}, not '{value}' in '{clones}'")
         try:
             fraction:float = float(fraction_str)
         except ValueError:
-            raise ValueError(f"Clone fractions must be numbers (e.g. 0.4,0.2:C1,0.3), not '{fraction_str}' in '{clones}'")
+            raise ValueError(f"Clone fractions must be numbers (e.g. C0>C1:0.4), not '{fraction_str}' in '{clones}'")
         if fraction <= 0 or fraction > 1:
             raise ValueError(f"Clone fractions must be between 0 and 1, not '{fraction_str}' in '{clones}'")
         # The parent must be the truncal clone or a previous subclone
-        parent = parent.upper()
         if parent and parent not in [f"C{i}" for i in range(clone_i)]:
             raise ValueError(f"The parent of C{clone_i} must be one of {', '.join(f'C{i}' for i in range(clone_i))}, not '{parent}' in '{clones}'")
         structure.append((fraction, parent if parent else None))
@@ -1427,10 +1433,11 @@ def simulate_clone_timeline(clone_tree:pd.DataFrame, cna_config:dict) -> tuple[p
 
     return (clone_tree[['ID', 'ParentID', 'Distance', 'Share', 'CCF']], segments_df)
 
-def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:bool, prefix_list_f:tuple[str, ...], clone_list_f:tuple[list|None, ...]) -> tuple[dict, dict, dict, dict]:
+def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:bool, prefix_list_f:tuple[str, ...], clone_list_f:tuple[list|None, ...], simcha_dir_list_f:tuple[str, ...]|None=None) -> tuple[dict, dict, dict, dict]:
 
     """
-    Function to simulate the clonal tree, and the CNA and SV profiles of each clone for each donor based on SimChA tool (tree mode). The branches of the SimChA tree are the segments of the clone lineages
+    Function to simulate the clonal tree, and the CNA and SV profiles of each clone for each donor based on SimChA tool (tree mode). The branches of the SimChA tree are the segments of the clone lineages.
+    If simcha_dir_list_f is given, the SimChA inputs and results of each donor are saved in that directory
     """
 
     # Number of simple inversions and translocations per donor in PCAWG (pan-cancer, not enough data to do it by tumor type)
@@ -1489,6 +1496,10 @@ def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:
                     break
             else:
                 raise RuntimeError(f"SimChA failed for donor {prefix_list_f[idx]}: {(command_logs.stdout + command_logs.stderr)[-500:]}")
+
+            # Save SimChA inputs (config and tree) and results
+            if simcha_dir_list_f is not None:
+                shutil.copytree(tmp_donor_results_dir, simcha_dir_list_f[idx], dirs_exist_ok=True)
 
             # Load results (SimChA sample_id is the segment). The final karyotype of each clone is the one of its last segment
             last_segment:dict = clone_segments.groupby('Clone')['Segment'].last().to_dict()
@@ -1743,7 +1754,13 @@ def availTumors(default_tumors_f:list[str]=default_tumors):
               type=click.STRING,
               default=None,
               show_default=False,
-              help="Subclones of each donor: comma separated fractions of tumor cells that belong only to each subclone (C1, C2...) at the end of the simulation, optionally followed by ':' and the parent clone (e.g. 0.4,0.2:C1,0.3:C0). The rest of the cells belong to the truncal clone (C0). Use 0 for no subclones. Default is a random tree for each donor. Check the README for more details")
+              help="Subclones of each donor: comma separated '<parent>><clone>:<fraction>' values (e.g. 'C0>C1:0.4,C1>C2:0.2'), where fraction is the fraction of tumor cells that belong only to that subclone at the end of the simulation. Subclones must be defined in order (C1, C2...), and the parent is optional ('C1:0.4' descends from a random previous clone). The rest of the cells belong to the truncal clone (C0). Use 0 for no subclones. Default is a random tree for each donor. Quote the value, since '>' is a shell redirection. Check the README for more details")
+@click.option("--simcha/--no-simcha", "saveSimcha",
+              is_flag=True,
+              required=False,
+              default=False,
+              show_default=True,
+              help="Save the SimChA inputs (config and clonal tree) and results of each donor in a '_simcha' directory")
 @click.option("--AF-noise/--no-AF-noise", "afNoise",
               is_flag=True,
               required=False,
@@ -1758,7 +1775,7 @@ def availTumors(default_tumors_f:list[str]=default_tumors):
 @click.version_option(version=VERSION,
                       package_name="OncoGAN",
                       prog_name="OncoGAN")
-def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19, simulateMuts, simulateCNA_SV, savePlots, clones, afNoise, depth):
+def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19, simulateMuts, simulateCNA_SV, savePlots, clones, saveSimcha, afNoise, depth):
 
     """
     Command to simulate mutations (VCF), CNAs and SVs for different tumor types using a Flow-Matching Diffusion model
@@ -1827,7 +1844,8 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
             
     if simulateCNA_SV:
         # Simulate CNA and SV profiles
-        cna_profile, sv_profile, clone_trees, clone_segments = simulate_cna_sv_profile(counts_tumor_tag, sex, hg19, prefix_list, clone_list)
+        simcha_dir_list:tuple[str, ...]|None = tuple(f"{outDir}/{tumor if tumor is not None else case_tumor}_{prefix_list[idx]}_simcha" for idx, case_tumor in enumerate(counts_tumor_tag)) if saveSimcha else None
+        cna_profile, sv_profile, clone_trees, clone_segments = simulate_cna_sv_profile(counts_tumor_tag, sex, hg19, prefix_list, clone_list, simcha_dir_list)
 
     # Assemble one donor at a time
     for idx, case_tumor in tqdm(enumerate(counts_tumor_tag), desc = "Donors"):
