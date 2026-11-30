@@ -1435,6 +1435,66 @@ def simulate_clone_timeline(clone_tree:pd.DataFrame, cna_config:dict) -> tuple[p
 
     return (clone_tree[['ID', 'ParentID', 'Distance', 'Share', 'CCF']], segments_df)
 
+def parse_karyotype(karyotype:str) -> list[list[tuple[str, bool, str, int, int]]]:
+
+    """
+    Function to parse a SimChA karyotype (e.g. [[H1>chr1[0:100)~H2<chr3[50:80)];[...]]) into a list of contigs, each one a list of reference regions (haplotype, forward, chrom, start, end)
+    """
+
+    region_pattern:re.Pattern = re.compile(r'(H[12])([<>])(\w+)\[(\d+):(\d+)\)')
+    return [[(hap, direction == '>', chrom, int(start), int(end)) for hap, direction, chrom, start, end in region_pattern.findall(contig)] for contig in karyotype[1:-1].split(';')]
+
+def contig_to_reference(regions:list[tuple[str, bool, str, int, int]], pos:int) -> str:
+
+    """
+    Function to convert a position in a SimChA contig into its reference coordinate (haplotype:chrom:position). The break is between the bases pos and pos+1 (1-based) of the reference
+    """
+
+    contig_start:int = 0
+    for hap, forward, chrom, start, end in regions:
+        if pos <= contig_start + (end - start):
+            offset:int = pos - contig_start
+            return f"{hap}:{chrom}:{start + offset if forward else end - offset}"
+        contig_start += end - start
+    raise ValueError(f"Position {pos} is outside the contig")
+
+def sv_breakpoints(events:pd.DataFrame, final_karyotypes:pd.DataFrame, simcha_tree:pd.DataFrame) -> pd.DataFrame:
+
+    """
+    Function to add the reference coordinates of the breakpoints of inversions and translocations (SimChA describes them with contig positions). The karyotype before each event is the one
+    after the previous event of the same segment, or the final karyotype of the parent segment for the first event
+    """
+
+    parent:dict = dict(zip(simcha_tree['ID'], simcha_tree['ParentID']))
+    final:dict = dict(zip(final_karyotypes['sample_id'], final_karyotypes['karyotype']))
+    breakpoint_a:list[str] = []
+    breakpoint_b:list[str] = []
+    previous:dict = {}
+    for event in events.itertuples():
+        karyotype:list = parse_karyotype(previous.get(event.sample_id, final[parent[event.sample_id]]))
+        info:dict = dict(x.split(':') for x in event.description.split(';') if ':' in x)
+        if event.event_type == 'InternalInversion':
+            regions:list = karyotype[int(info['contig'])]
+            breakpoint_a.append(contig_to_reference(regions, int(info['start'])))
+            breakpoint_b.append(contig_to_reference(regions, int(info['end'])))
+        elif event.event_type == 'Translocation':
+            regions_a:list = karyotype[int(info['contigA'])]
+            regions_b:list = karyotype[int(info['contigB'])]
+            # SimChA reverts the second contig before breaking it
+            if info['invertedB'] == 'True':
+                regions_b = [(hap, not forward, chrom, start, end) for hap, forward, chrom, start, end in reversed(regions_b)]
+            breakpoint_a.append(contig_to_reference(regions_a, int(info['posA'])))
+            breakpoint_b.append(contig_to_reference(regions_b, int(info['posB'])))
+        else:
+            breakpoint_a.append('.')
+            breakpoint_b.append('.')
+        previous[event.sample_id] = event.karyotype
+
+    events = events.drop(columns=['karyotype'])
+    events['breakpoint_a'] = breakpoint_a
+    events['breakpoint_b'] = breakpoint_b
+    return events
+
 def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:bool, prefix_list_f:tuple[str, ...], clone_list_f:tuple[list|None, ...], simcha_dir_list_f:tuple[str, ...]|None=None) -> tuple[dict, dict, dict, dict]:
 
     """
@@ -1492,7 +1552,7 @@ def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:
                                         '--config', f'{cna_donor_config_json}',
                                         '--tree', f'{clone_tree_tsv}',
                                         '--output', f'{tmp_donor_results_dir}',
-                                        '-d', '-s']
+                                        '-d', '-s', '-k']
                 command_logs = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 if command_logs.returncode == 0 and os.path.exists(f'{tmp_donor_results_dir}/copynumbers.tsv'):
                     break
@@ -1514,6 +1574,8 @@ def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:
             donor_cna = pd.concat([donor_cna.astype(object), global_cna_profile(donor_cna, clone_tree).astype(object)], ignore_index=True)
             # Each event is carried by the clones of its segment (the segment is only used to annotate the mutations, and it is not saved)
             donor_sv:pd.DataFrame = pd.read_csv(f'{tmp_donor_results_dir}/events.tsv', sep='\t')
+            # Reference coordinates of the inversion and translocation breakpoints (the karyotype after each event is only used for this)
+            donor_sv = sv_breakpoints(donor_sv, pd.read_csv(f'{tmp_donor_results_dir}/karyotypes.tsv', sep='\t'), simcha_tree)
             donor_sv = donor_sv.rename(columns={'sample_id': 'segment'})
             donor_sv.insert(0, 'clone', donor_sv['segment'].map(dict(zip(clone_segments['Segment'], clone_segments['Clones'].str.join(',')))))
             donor_sv.insert(0, 'sample_id', prefix_list_f[idx])
