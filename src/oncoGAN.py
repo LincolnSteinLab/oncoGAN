@@ -1511,6 +1511,7 @@ def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:
             donor_cna = donor_cna.rename(columns={'sample_id': 'clone'})
             donor_cna.insert(0, 'sample_id', prefix_list_f[idx])
             donor_cna['tumor'] = tumor
+            donor_cna = pd.concat([donor_cna.astype(object), global_cna_profile(donor_cna, clone_tree).astype(object)], ignore_index=True)
             # Each event is carried by the clones of its segment (the segment is only used to annotate the mutations, and it is not saved)
             donor_sv:pd.DataFrame = pd.read_csv(f'{tmp_donor_results_dir}/events.tsv', sep='\t')
             donor_sv = donor_sv.rename(columns={'sample_id': 'segment'})
@@ -1527,6 +1528,42 @@ def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:
             segments[idx] = clone_segments
 
     return (cna, sv, clones, segments)
+
+def global_cna_profile(cna_f:pd.DataFrame, clone_tree:pd.DataFrame) -> pd.DataFrame:
+
+    """
+    Function to combine the copy number profile of each clone into a global one (clone 'global'), weighting each clone by its fraction of tumor cells (its CCF minus the CCF of its subclones)
+    """
+
+    # Fraction of tumor cells that belong to each clone and not to its subclones
+    cell_fraction:dict = {clone.ID: clone.CCF - clone_tree.loc[(clone_tree['ParentID'] == clone.ID) & (clone_tree['ID'] != clone.ID), 'CCF'].sum() for clone in clone_tree.itertuples()}
+
+    rows:list[dict] = []
+    for chrom, chrom_cna in cna_f.groupby('chrom', sort=False):
+        # Common segments of all the clones (a new segment starts wherever a clone has a breakpoint)
+        starts:np.ndarray = np.unique(chrom_cna['start'].to_numpy(dtype=int))
+        ends:np.ndarray = np.append(starts[1:] - 1, chrom_cna['end'].max())
+        cn_a:np.ndarray = np.zeros(len(starts))
+        cn_b:np.ndarray = np.zeros(len(starts))
+        for clone_id, clone_cna in chrom_cna.groupby('clone'):
+            clone_cna = clone_cna.sort_values('start')
+            i:np.ndarray = np.searchsorted(clone_cna['start'].to_numpy(dtype=int), starts, side='right') - 1
+            cn_a += cell_fraction[clone_id] * clone_cna['cn_a'].to_numpy(dtype=float)[i]
+            cn_b += cell_fraction[clone_id] * clone_cna['cn_b'].to_numpy(dtype=float)[i]
+        cn_a, cn_b = cn_a.round(3), cn_b.round(3)
+
+        # Merge consecutive segments with the same copy number
+        for k in range(len(starts)):
+            if rows and rows[-1]['chrom'] == chrom and rows[-1]['cn_a'] == cn_a[k] and rows[-1]['cn_b'] == cn_b[k]:
+                rows[-1]['end'] = ends[k]
+            else:
+                rows.append({'chrom': chrom, 'start': starts[k], 'end': ends[k], 'cn_a': cn_a[k], 'cn_b': cn_b[k]})
+
+    global_cna:pd.DataFrame = pd.DataFrame(rows)
+    global_cna.insert(0, 'clone', 'global')
+    global_cna.insert(0, 'sample_id', cna_f['sample_id'].iloc[0])
+    global_cna['tumor'] = cna_f['tumor'].iloc[0]
+    return global_cna[cna_f.columns]
 
 def update_vafs_cna(vcf_f:pd.DataFrame, events:pd.DataFrame, clone_tree:pd.DataFrame, segments:pd.DataFrame, nit_f:float, sex_f:str, hg19:bool, depth:int|None=None) -> tuple[pd.DataFrame, pd.DataFrame]:
 

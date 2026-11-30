@@ -225,7 +225,7 @@ The time when each subclone appears is random, and the number of mutations and C
 
 The clonal tree is saved in the `_clones.tsv` file (`Distance`: number of CNA-SV events of the clone, `Share`: fraction of mutations of the clone, `CCF`: cancer cell fraction). Other outputs with clone information:
 
-- `_cna.tsv`: copy number profile of each clone at the end of the simulation (`clone` column).
+- `_cna.tsv`: copy number profile of each clone at the end of the simulation (`clone` column). The `global` rows combine all the clones, weighting each one by its fraction of tumor cells (its CCF minus the CCF of its subclones). For example, with `C0>C1:0.4`, a region with 2 copies in `C0` and 3 in `C1` has 0.6 × 2 + 0.4 × 3 = 2.4 copies in the `global` profile. Normal cells (`--NinT`) are not included.
 - `_sv.tsv`: the `clone` column has all the clones that carry each event (e.g. `C0,C1`).
 - `_events_order.tsv`: a single timeline with all the mutations and CNA-SV events of the donor (`event_time`), together with the clones that carry each of them (e.g. `C0,C1` for an event that happened in `C0` before `C1` appeared, or `C1` for an event that only happened in `C1`). The appearance of each subclone is also an event (`clone`), with `parent>child` in the `clone` column (e.g. `C0>C1`).
 - VCF: `TA` and `AL` have the total number of alleles and the alleles carrying the mutation in each clone that inherited it (e.g. `TA=C0:2,C1:3;AL=C0:H1,C1:H1|H1_dup12`, or `C1:.` if the mutation was lost in `C1`), and `CCF` the fraction of tumor cells that carry it.
