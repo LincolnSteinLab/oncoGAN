@@ -1418,11 +1418,13 @@ def simulate_clone_timeline(clone_tree:pd.DataFrame, cna_config:dict) -> tuple[p
         weight[0] = -segments_df.loc[0, 'Start']
     segments_df['Share'] = weight / weight.sum()
 
-    # Number of truncal events, sampled as SimChA does in the repeats mode (Gamma distribution with the config mean and shape). The configs were fitted to bulk (mostly clonal) profiles,
-    # so the truncal segment keeps the whole number and the rest of the events are added in the same proportion as the mutations
+    # Number of events, sampled as SimChA does in the repeats mode (Gamma distribution with the config mean and shape). Half of the donors use each approach:
+    # - The truncal segment keeps the whole number and the subclonal events are added on top (clones have more events than the config)
+    # - The whole number is split between the segments by their share (clones have about the same number of events as the config)
     rate_mean:float = cna_config['SimParams']['RateMean']
     rate_shape:float = cna_config['SimParams'].get('RateShape', 1.0)
-    n_truncal:int = max(1, round(np.random.gamma(rate_shape, rate_mean / rate_shape)))
+    n_events:int = max(1, round(np.random.gamma(rate_shape, rate_mean / rate_shape)))
+    n_truncal:int = n_events if random.random() < 0.5 else max(1, round(n_events * truncal_share))
     segments_df['Distance'] = (segments_df['Share'] / truncal_share * n_truncal).round().astype(int)
     segments_df.loc[0, 'Distance'] = n_truncal
 
