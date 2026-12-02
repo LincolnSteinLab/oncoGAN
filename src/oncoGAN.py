@@ -32,7 +32,6 @@ from cna_annotation import TumorGenome, norm_chr
 VERSION = "1.0.0"
 
 default_tumors:list[str] = ["Biliary-AdenoCA","Bladder-TCC","Bone-Leiomyo","Bone-Osteosarc","Breast-AdenoCa","Cervix-SCC","CNS-GBM","CNS-Medullo","CNS-Oligo","CNS-PiloAstro","ColoRect-AdenoCA","Eso-AdenoCa","Head-SCC","Kidney-ChRCC","Kidney-RCC","Liver-HCC","Lung-AdenoCA","Lung-SCC","Lymph-BNHL","Lymph-CLL","Myeloid-MPN","Ovary-AdenoCA","Panc-AdenoCA","Panc-Endocrine","Prost-AdenoCA","Skin-Melanoma","Stomach-AdenoCA","Thy-AdenoCA","Uterus-AdenoCA"]
-long_indel_cols:list[str] = ["medium_ins", "big_ins", "medium_del", "big_del"]
 default_cna_tumors:dict[str, list[str]] = {
     "Biliary-AdenoCA": ["main"], 
     "Bladder-TCC": ["BLCA"],
@@ -139,9 +138,6 @@ def validate_template(template:str, default_tumors:list[str]) -> pd.DataFrame:
     # Convert signature values to integers
     cols_to_int:pd.Index = df.columns.difference(["ID", "Tumor", "NinT", "Clones"])
     df[cols_to_int] = (df[cols_to_int].apply(pd.to_numeric, errors="coerce").fillna(0).astype(int))
-
-    # Long indels are simulated by the 5+ classes of the ID signatures, so medium/big indel columns from old templates are ignored
-    df = df.drop(columns=long_indel_cols, errors='ignore')
 
     return df
 
@@ -313,9 +309,6 @@ def simulate_counts(tumor_f:str, nCases_f:int) -> pd.DataFrame:
         raise RuntimeError(f"Unable to simulate {nCases_f} valid donors for {tumor_f} after {max_attempts} attempts (got {counts.shape[0]})")
 
     counts = counts.sample(n=nCases_f).reset_index(drop=True)
-
-    # Long indels are already simulated by the 5+ classes of the ID signatures, so the medium/big indel counts are not used (they will be removed from the next model)
-    counts = counts.drop(columns=long_indel_cols, errors='ignore')
 
     return counts
 
