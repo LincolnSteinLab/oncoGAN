@@ -133,6 +133,10 @@ vcfGANerator --help
 #  --template PATH         File in CSV format with the number of each type of
 #                          mutation to simulate for each donor (template
 #                          available on GitHub)
+#  --mutational_profiles [pcawg|cosmic]
+#                          Mutational profiles used to train the models that
+#                          simulate the SBS and indel contexts of each
+#                          signature  [default: pcawg]
 #  -r, --refGenome PATH    hg19 reference genome in fasta format  [required]
 #  --prefix TEXT           Prefix to name the output. If not, '--tumor'
 #                          option is used as prefix

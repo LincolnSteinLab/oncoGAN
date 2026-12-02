@@ -349,7 +349,7 @@ def simulate_sex(tumor_list_f:tuple[str, ...]) -> list[str]:
             
     return sex_list
 
-def simulate_signatures(counts_f:pd.DataFrame) -> dict:
+def simulate_signatures(counts_f:pd.DataFrame, mut_profiles_f:str) -> dict:
 
     """
     Function to simulate the mutational signatures for each donor
@@ -491,15 +491,18 @@ def simulate_signatures(counts_f:pd.DataFrame) -> dict:
     sbs_list:list[str] = [feature for feature, count in signatures2sim.items() for _ in range(count*100) if feature.startswith("SBS")]
     indel_list:list[str] = [feature for feature, count in signatures2sim.items() for _ in range(count*100) if feature.startswith("ID")]
 
+    # Models trained with PCAWG (default) or COSMIC mutational profiles
+    models_suffix:str = '_cosmic' if mut_profiles_f == 'cosmic' else ''
+
     # Generate the signatures
     sbs:pd.DataFrame|None
     if len(sbs_list) > 0:
-        sbs = calo_forest_generation('/oncoGAN/trained_models/sbs_context', sbs_list)
+        sbs = calo_forest_generation(f'/oncoGAN/trained_models/sbs_context{models_suffix}', sbs_list)
     else:
         sbs = None
     indels:pd.DataFrame|None
     if len(indel_list) > 0:
-        indels = calo_forest_generation('/oncoGAN/trained_models/indel_context', indel_list)
+        indels = calo_forest_generation(f'/oncoGAN/trained_models/indel_context{models_suffix}', indel_list)
     else:
         indels = None
     
@@ -1756,6 +1759,11 @@ def availTumors(default_tumors_f:list[str]=default_tumors):
               default=None,
               show_default=False,
               help="File in CSV format with the number of each type of mutation to simulate for each donor (template available on GitHub)")
+@click.option("--mutational_profiles", "mutProfiles",
+              type=click.Choice(["pcawg", "cosmic"]),
+              default="pcawg",
+              show_default=True,
+              help="Mutational profiles used to train the models that simulate the SBS and indel contexts of each signature")
 @click.option("-r", "--refGenome", "refGenome",
               type=click.Path(exists=True, file_okay=True),
               required=True,
@@ -1803,7 +1811,7 @@ def availTumors(default_tumors_f:list[str]=default_tumors):
 @click.version_option(version=VERSION,
                       package_name="OncoGAN",
                       prog_name="OncoGAN")
-def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19, savePlots, clones, saveSimcha, afNoise, depth):
+def oncoGAN(cpus, tumor, nCases, nit, template, mutProfiles, refGenome, prefix, outDir, hg19, savePlots, clones, saveSimcha, afNoise, depth):
 
     """
     Command to simulate mutations (VCF), CNAs and SVs for different tumor types using a Flow-Matching Diffusion model
@@ -1850,7 +1858,7 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
     sex:list[str] = simulate_sex(counts_tumor_tag)
     
     # Simulate mutational signatures (SBS and ID)
-    signatures:dict = simulate_signatures(counts)
+    signatures:dict = simulate_signatures(counts, mutProfiles)
     
     # Simulate genomic pattern profiles
     genomic_patterns:pd.DataFrame = simulate_genomic_profile(counts_tumor_tag, counts_total, sex)
@@ -1900,6 +1908,7 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
             out.write(f"##fileDate={date.today().strftime('%Y%m%d')}\n")
             out.write(f"##source=OncoGAN-v{VERSION}\n")
             out.write(f"##reference={'hg19' if hg19 else 'hg38'}\n")
+            out.write(f"##mutational_profile={mutProfiles}\n")
             out.write(f"##sex={sex[idx]}\n")
             out.write(f"##purity={1 - nit_list[idx]:.2f}\n")
             out.write('##INFO=<ID=MUTID,Number=A,Type=Integer,Description="Mutation ID">\n')
