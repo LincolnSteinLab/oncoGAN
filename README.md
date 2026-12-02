@@ -1,4 +1,4 @@
-[![license](https://img.shields.io/badge/license-MIT-yellow.svg)](https://github.com/LincolnSteinLab/oncoGAN/tree/main/LICENSE) ![version](https://badgen.net/badge/version/v1.0.0/blue) ![fasta2bam](https://badgen.net/badge/fasta2bam/v0.1/blue)
+[![license](https://img.shields.io/badge/license-MIT-yellow.svg)](https://github.com/LincolnSteinLab/oncoGAN/tree/main/LICENSE) ![version](https://badgen.net/badge/version/v1.0.0/blue)
  [![zenodo](https://img.shields.io/badge/docs-zenodo-green)](https://zenodo.org/records/13946726) [![DOI](https://zenodo.org/badge/doi/10.5281/zenodo.13946726.svg)](https://doi.org/10.5281/zenodo.13946726) [![Model on HF](https://huggingface.co/datasets/huggingface/badges/resolve/main/model-on-hf-sm-dark.svg)](https://huggingface.co/anderdnavarro/OncoGAN) [![Dataset on HF](https://huggingface.co/datasets/huggingface/badges/resolve/main/dataset-on-hf-sm-dark.svg)](https://huggingface.co/collections/anderdnavarro/oncogan-67110940dcbafe5f1aa2d524)
 
 # OncoGAN
@@ -36,18 +36,13 @@ Additionally:
     - [Calo-Forest command](#calo-forest-command)
     - [DAE command](#dae-command)
 4. [DeepTumour](#deeptumour)
-5. [Create tumor BAMs](#create-tumor-bams)
-    - [Preparation of a tumor FASTA genome](#preparation-of-a-tumor-fasta-genome)
-    - [InSilicoSeq](#insilicoseq)
-    - [BAMsurgeon](#bamsurgeon)
 
 ## Installation
 
-We have created three docker images with all dependencies installed as there are version incompatibility issues between the different modules: 
+We have created two docker images with all dependencies installed as there are version incompatibility issues between the different modules: 
 
 - OncoGAN -> Environment and scripts used to simulate and train OncoGAN models
 - DeepTumour -> Algorithm developed to detect the tumor type of origin based o somatic mutations ([Ref](https://www.nature.com/articles/s41467-019-13825-8))
-- fasta2bam -> Module to generate FASTQ/BAM files using OncoGAN's output
 
 However, due to the size of the models, they couldn’t be stored in the Docker images and need to be downloaded separately (*see [Download models](#Download-models) section below*).
 
@@ -61,9 +56,6 @@ docker pull oicr/oncogan:v1.0.0
 
 # DeepTumour
 docker pull ghcr.io/lincolnsteinlab/deeptumour:3.0.5
-
-# fasta2bam
-docker pull oicr/oncogan:fasta2bam_v0.1
 ```
 
 ### Singularity
@@ -76,9 +68,6 @@ singularity pull docker://oicr/oncogan:v1.0.0
 
 # DeepTumour
 singularity pull docker://ghcr.io/lincolnsteinlab/deeptumour:3.0.5
-
-# fasta2bam
-singularity pull docker://oicr/oncogan:fasta2bam_v0.1
 ```
 
 ### Download models
@@ -340,115 +329,3 @@ singularity exec \
 #   --stdout            Use this tag to print the results to stdout instead of saving them to a file
 #   --help              Show this message and exit.
 ```
-
-## Create tumor BAMs
-
-The `fasta2bam` module is a set of scripts used to generate FASTQ and BAM files from OncoGAN’s output. We provide two different approaches to generate the BAM files:
-
-1. [**InSilicoSeq**](https://insilicoseq.readthedocs.io/en/latest/): A tool that simulates sequencing reads (FASTQs) from a reference/custom genome. Using the [`OncoGAN-to-FASTA` function](#preparation-of-a-tumor-fasta-genome), we incorporate the mutations and CNAs from OncoGAN’s output into a reference FASTA genome to create the tumor genome that will serve as input for InSilicoSeq.
-2. [**BAMsurgeon**](https://github.com/adamewing/bamsurgeon/tree/master): A tool that modifies existing BAMs to add synthetic mutations, CNAs and SVs.
-
-Example files for testing are available in the [`bam_implementation` folder](bam_implementation/test).
-
-> **Information**: If you need assistance integrating OncoGAN’s output with other tools, feel free to open an issue.
-
-### Preparation of a tumor FASTA genome
-
-To use InSilicoSeq, we first need to create a tumor FASTA genome that incorporates the mutations and CNAs from OncoGAN’s output, preserving the simulated order of events. The output is a FASTA genome that can also be used with any other FASTA-to-FASTAQ generator tool. This is accomplished using the `OncoGAN-to-FASTA` function:
-
-```bash
-docker run --rm -u $(id -u):$(id -g) \
-           -v $(pwd):/home \
-           -v /PATH_TO_HG19_OR_HG38_DIR/:/reference \
-           -v /PATH_TO_FILES/:/files \
-           -it oicr/oncogan:fasta2bam_v0.1 \
-           OncoGAN-to-FASTA --input files/test_mutations_cna_adjusted.vcf \
-                            --reference_genome files/reference/hg19_chr1_1_20000000.fa \
-                            --events files/test_events_order.tsv \
-                            --sv files/test_sv.tsv \
-                            --dbSNP files/test_dbSNP_germline.vcf \
-                            --out_dir insilicoseq_test_cna
-
-# or
-
-singularity exec -H ${pwd}:/home \
-            -B /PATH_TO_HG19_OR_HG38_DIR/:/reference \
-            -B /PATH_TO_FILES/:/files \
-            /PATH_TO/oncogan_fasta2bam_v0.1.sif /usr/local/bin/_entrypoint.sh python3 /src/launcher.py \
-            OncoGAN-to-FASTA --input test/test_mutations_cna_adjusted.vcf \
-                             --reference_genome test/reference/hg19_chr1_1_20000000.fa \
-                             --events test/test_events_order.tsv \
-                             --sv test/test_sv.tsv \
-                             --dbSNP test/test_dbSNP_germline.vcf \
-                             --out_dir insilicoseq_test_cna
-```
-
-### InSilicoSeq
-
-Once the custom FASTA genome is created, we can use InSilicoSeq wrapper to generate the FASTQ files. Then, they can be aligned to the reference genome using any aligner (e.g. BWA, Bowtie2, etc.) to create the BAM files.
-
-```bash
-docker run --rm -u $(id -u):$(id -g) \
-           -v $(pwd):/home \
-           -v /PATH_TO_HG19_OR_HG38_DIR/:/reference \
-           -v /PATH_TO_CUSTOM_FASTA/:/fasta \
-           -it oicr/oncogan:fasta2bam_v0.1 \
-           InSilicoSeq --cpus 20 \
-                       --prefix insilicoseq_test_sim1 \
-                       --custom_genome fasta/sim1_genome.fa \
-                       --reference_genome reference/hg19_chr1_1_20000000.fa \
-                       --out_dir insilicoseq_test_cna \
-                       --coverage 30
-
-# or
-
-singularity exec -H ${pwd}:/home \
-            -B /PATH_TO_HG19_OR_HG38_DIR/:/reference \
-            -B /PATH_TO_CUSTOM_FASTA/:/fasta \
-            /PATH_TO/oncogan_fasta2bam_v0.1.sif /usr/local/bin/_entrypoint.sh python3 /src/launcher.py \
-            InSilicoSeq --cpus 20 \
-                       --prefix insilicoseq_test_sim1 \
-                       --custom_genome fasta/sim1_genome.fa \
-                       --reference_genome reference/hg19_chr1_1_20000000.fa \
-                       --out_dir insilicoseq_test_cna \
-                       --coverage 30
-```
-
-### BAMsurgeon
-
-BAMsurgeon requires a reference BAM file in which mutations will be inserted. Ideally, users should provide their own BAM file for this purpose. However, if no real BAM is available, you can generate one by first creating a custom FASTA genome containing only germline variants using the `OncoGAN-to-FASTA` function. This FASTA can then be used as input for `InSilicoSeq` to simulate a normal BAM file.
-
-```bash
-docker run --rm -u $(id -u):$(id -g) \
-           -v $(pwd):/home \
-           -v /PATH_TO_FILES/:/files \
-           -v /REFERENCE_BAMS/:/bams \
-           -it oicr/oncogan:fasta2bam_v0.1 \
-           BAMsurgeon --cpus 20 \
-                      --varfile files/test_mutations_cna_adjusted_bamsurgeon.vcf \
-                      --sv_varfile files/test_sv.tsv \
-                      --cnv_varfile files/test_cna.tsv \
-                      --bamfile bams/test_normal_bam/hg19_normal.bam \
-                      --donorbam bams/test_donorbam/hg19_donorbam.bam \
-                      --reference files/reference/hg19_chr1_1_20000000.fa \
-                      --prefix bamsurgeon_test_sim1 \
-                      --out_dir bamsurgeon_test_cna
-
-# or
-
-singularity exec -H ${pwd}:/home \
-            -B /PATH_TO_FILES/:/files \
-            -B /REFERENCE_BAMS/:/bams \
-            /PATH_TO/oncogan_fasta2bam_v0.1.sif /usr/local/bin/_entrypoint.sh python3 /src/launcher.py \
-            BAMsurgeon --cpus 20 \
-                       --varfile files/test_mutations_cna_adjusted_bamsurgeon.vcf \
-                       --sv_varfile files/test_sv.tsv \
-                       --cnv_varfile files/test_cna.tsv \
-                       --bamfile bams/test_normal_bam/hg19_normal.bam \
-                       --donorbam bams/test_donorbam/hg19_donorbam.bam \
-                       --reference files/reference/hg19_chr1_1_20000000.fa \
-                       --prefix bamsurgeon_test_sim1 \
-                       --out_dir bamsurgeon_test_cna
-```
-
->Note: The `--donorbam` option in BAMSurgeon is used to extract additional reads for CNA duplications.
