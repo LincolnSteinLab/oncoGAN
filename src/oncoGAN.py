@@ -22,7 +22,7 @@ import random
 import pandas as pd
 import numpy as np
 from typing import Literal, NamedTuple, Sequence
-from datetime import date
+from datetime import date, datetime
 from liftover import ChainFile
 from tqdm import tqdm
 from pyfaidx import Fasta
@@ -140,6 +140,14 @@ def validate_template(template:str, default_tumors:list[str]) -> pd.DataFrame:
     df[cols_to_int] = (df[cols_to_int].apply(pd.to_numeric, errors="coerce").fillna(0).astype(int))
 
     return df
+
+def log_step(message:str) -> None:
+
+    """
+    Print the step of the simulation that is running, with the time it started
+    """
+
+    click.echo(f"[{datetime.now().astimezone():%Y-%m-%d %H:%M:%S %Z}] {message}")
 
 def chrom2int(chrom:str) -> int:
 
@@ -490,11 +498,13 @@ def simulate_signatures(counts_f:pd.DataFrame, mut_profiles_f:str) -> dict:
     # Generate the signatures
     sbs:pd.DataFrame|None
     if len(sbs_list) > 0:
+        log_step("Simulating SBS signatures")
         sbs = calo_forest_generation(f'/oncoGAN/trained_models/sbs_context{models_suffix}', sbs_list)
     else:
         sbs = None
     indels:pd.DataFrame|None
     if len(indel_list) > 0:
+        log_step("Simulating indel signatures")
         indels = calo_forest_generation(f'/oncoGAN/trained_models/indel_context{models_suffix}', indel_list)
     else:
         indels = None
@@ -1832,6 +1842,7 @@ def oncoGAN(cpus, tumor, nCases, nit, template, mutProfiles, refGenome, prefix, 
     
     # Simulate counts for each type of mutation
     if template is None:
+        log_step("Simulating donor characteristics")
         counts:pd.DataFrame = simulate_counts(tumor, nCases)
         prefix_list:tuple[str, ...] = tuple(f"{(prefix or 'sim')}{idx+1}" for idx in range(nCases))
         nit_list:tuple[float, ...] = tuple(nit for _ in range(nCases))
@@ -1854,9 +1865,11 @@ def oncoGAN(cpus, tumor, nCases, nit, template, mutProfiles, refGenome, prefix, 
     signatures:dict = simulate_signatures(counts, mutProfiles)
     
     # Simulate genomic pattern profiles
+    log_step("Simulating genomic profiles")
     genomic_patterns:pd.DataFrame = simulate_genomic_profile(counts_tumor_tag, counts_total, sex)
 
     # Simulate driver profiles
+    log_step("Simulating driver mutations")
     driver_profiles:pd.DataFrame = simulate_driver_profile(counts_tumor_tag)
     driver_mutations:dict = select_driver_mutations(counts_tumor_tag, driver_profiles)
     counts_drivers_total:pd.Series = counts_total + driver_profiles.sum(axis=1)
@@ -1865,10 +1878,12 @@ def oncoGAN(cpus, tumor, nCases, nit, template, mutProfiles, refGenome, prefix, 
     mut_vafs:dict = {idx: [0.0] * counts_drivers_total[idx] for idx in range(len(counts_tumor_tag))}
             
     # Simulate CNA and SV profiles
+    log_step("Simulating CNA-SV profiles with SimChA")
     simcha_dir_list:tuple[str, ...]|None = tuple(f"{outDir}/{tumor if tumor is not None else case_tumor}_{prefix_list[idx]}_simcha" for idx, case_tumor in enumerate(counts_tumor_tag)) if saveSimcha else None
     cna_profile, sv_profile, clone_trees, clone_segments = simulate_cna_sv_profile(counts_tumor_tag, sex, hg19, prefix_list, clone_list, simcha_dir_list)
 
     # Assemble one donor at a time
+    log_step("Assembling donors")
     for idx, case_tumor in tqdm(enumerate(counts_tumor_tag), desc = "Donors"):
         output:str = f"{outDir}/{tumor if tumor is not None else case_tumor}_{prefix_list[idx]}"
         
