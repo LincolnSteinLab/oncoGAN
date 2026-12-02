@@ -6,7 +6,6 @@ warnings.filterwarnings(action="ignore", message="h5py is running against HDF5")
 import click
 from caloforest_training import TrainCaloForest, UseCaloForest
 from oncoGAN import availTumors, oncoGAN
-from mergeVCFs import mergeVCFs
 
 @click.group()
 def cli():
@@ -14,7 +13,6 @@ def cli():
 
 cli.add_command(availTumors)
 cli.add_command(oncoGAN)
-cli.add_command(mergeVCFs)
 cli.add_command(TrainCaloForest)
 cli.add_command(UseCaloForest)
 if __name__ == '__main__':
