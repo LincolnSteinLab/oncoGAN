@@ -138,8 +138,6 @@ vcfGANerator --help
 #                          option is used as prefix
 #  --outDir DIRECTORY      Directory where save the simulations [default: .]
 #  --hg19                  Transform the mutations to hg19. [default: hg38]
-#  --mut / --no-mut        Simulate mutations  [default: mut]
-#  --CNA-SV / --no-CNA-SV  Simulate CNA and SV events  [default: CNA-SV]
 #  --plots / --no-plots    Save plots  [default: plots]
 #  --clones TEXT           Subclones of each donor: comma separated
 #                          '<parent>><clone>:<fraction>' values (e.g.
@@ -158,9 +156,9 @@ vcfGANerator --help
 #                          [default: no-simcha]
 #  --AF-noise / --no-AF-noise
 #                          Add sequencing noise to the AF (reads sampled with
-#                          '--depth' coverage) when simulating CNA-SV events.
-#                          If not, the AF is the expected value from the copy
-#                          number and clone structure  [default: AF-noise]
+#                          '--depth' coverage). If not, the AF is the expected
+#                          value from the copy number and clone structure
+#                          [default: AF-noise]
 #  --depth INTEGER RANGE   Mean sequencing depth used to add noise to the AF
 #                          [default: 60; x>=1]
 #  --version               Show the version and exit
@@ -169,7 +167,7 @@ vcfGANerator --help
 
 ### Tumors with custom profiles
 
-To generate tumors with custom profiles, users can use the [template](template_custom_simulation.csv), which contains a list of possible mutation types and signatures to simulate. If no CNA-SV are required, use the `--no-CNA-SV` option in the command line.
+To generate tumors with custom profiles, users can use the [template](template_custom_simulation.csv), which contains a list of possible mutation types and signatures to simulate.
 
 ```bash
 # Docker command
@@ -201,7 +199,7 @@ For singularity, the `-H` (for `/home`) and `-B` (for other directories) options
 
 ### Clonal structure
 
-When CNA-SV events are simulated, each donor has a clonal tree. `C0` is the truncal clone: all the tumor cells descend from it, so the mutations and CNA-SV events that happen before the first subclone appears are present in every tumor cell. Subclones (`C1`, `C2`...) appear in order and descend from `C0` or from a previous subclone. A subclone inherits all the events that happened in its parent before it appeared, and then adds its own ones. The parent keeps evolving after the subclone appears, so its new events are only carried by the parent cells (and by the subclones that appear later from it). By default, each donor gets a random tree (0-3 subclones). The `--clones` option defines the tree for all the donors:
+Each donor has a clonal tree. `C0` is the truncal clone: all the tumor cells descend from it, so the mutations and CNA-SV events that happen before the first subclone appears are present in every tumor cell. Subclones (`C1`, `C2`...) appear in order and descend from `C0` or from a previous subclone. A subclone inherits all the events that happened in its parent before it appeared, and then adds its own ones. The parent keeps evolving after the subclone appears, so its new events are only carried by the parent cells (and by the subclones that appear later from it). By default, each donor gets a random tree (0-3 subclones). The `--clones` option defines the tree for all the donors:
 
 - Each comma separated value defines one subclone with the format `<parent>><clone>:<fraction>`, the same notation used in the outputs (`C0>C1` for the appearance of `C1` from `C0`, and `C1:<value>` for a value of `C1`). For example, `C0>C1:0.3` defines the subclone `C1`, which descends from `C0` and has 30% of the tumor cells.
 - Subclones must be defined in order: `C1` first, then `C2`, and so on. The parent must be `C0` or a previous subclone. The parent is optional: `C1:0.3` descends from a random previous clone.
@@ -225,7 +223,7 @@ The time when each subclone appears is random, and the number of mutations and C
 
 The clonal tree is saved in the `_clones.tsv` file (`Distance`: number of CNA-SV events of the clone, `Share`: fraction of mutations of the clone, `CCF`: cancer cell fraction). Other outputs with clone information:
 
-- `_cna.tsv`: copy number profile of each clone at the end of the simulation (`clone` column). The `global` rows combine all the clones, weighting each one by its fraction of tumor cells (its CCF minus the CCF of its subclones). For example, with `C0>C1:0.4`, a region with 2 copies in `C0` and 3 in `C1` has 0.6 × 2 + 0.4 × 3 = 2.4 copies in the `global` profile. Normal cells (`--NinT`) are not included.
+- `_cna.tsv`: copy number profile of each clone at the end of the simulation (`clone` column). `cn_H1` and `cn_H2` are the copies of each haplotype, the same `H1` and `H2` used in the VCF and `_sv.tsv` files. The `global` rows combine all the clones, weighting each one by its fraction of tumor cells (its CCF minus the CCF of its subclones). For example, with `C0>C1:0.4`, a region with 2 copies in `C0` and 3 in `C1` has 0.6 × 2 + 0.4 × 3 = 2.4 copies in the `global` profile. Normal cells (`--NinT`) are not included. With `--plots` (default), `_cna_profile_clones.png` shows the profile of each clone, and `_cna_profile_global.png` the `global` one.
 - `_sv.tsv`: the `clone` column has all the clones that carry each event (e.g. `C0,C1`). For inversions and translocations, which don't change the copy number (empty `regions_gained` and `regions_lost`), `breakpoint_a` and `breakpoint_b` have the reference coordinates of the two breaks as `haplotype:chrom:position`, where the break is between the bases `position` and `position+1` (e.g. `H1:chr13:91452178`). The `description` column only has positions in the SimChA contigs, which can be made of pieces of several chromosomes after previous events. The rest of the events have `.` in both columns.
 - `_events_order.tsv`: a single timeline with all the mutations and CNA-SV events of the donor (`event_time`), together with the clones that carry each of them (e.g. `C0,C1` for an event that happened in `C0` before `C1` appeared, or `C1` for an event that only happened in `C1`). The appearance of each subclone is also an event (`clone`), with `parent>child` in the `clone` column (e.g. `C0>C1`).
 - VCF: `TA` and `AL` have the total number of alleles and the alleles carrying the mutation in each clone that inherited it (e.g. `TA=C0:2,C1:3;AL=C0:H1,C1:H1|H1_dup12`, or `C1:.` if the mutation was lost in `C1`), and `CCF` the fraction of tumor cells that carry it.

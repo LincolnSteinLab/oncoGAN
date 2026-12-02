@@ -771,54 +771,6 @@ def simulate_driver_profile(tumor_list_f:tuple[str, ...]) -> pd.DataFrame:
 
     return driver_profiles
 
-def simulate_vaf_rank(tumor_list_f:tuple[str, ...]) -> tuple[str, ...]:
-
-    """
-    Function to simulate the VAF range for each donor
-    """
-
-    rank_file:pd.DataFrame = pd.read_csv("/oncoGAN/trained_models/donor_vaf_rank.tsv", sep='\t') 
-
-    donor_vafs:list[str] = []
-    for tumor in tumor_list_f:
-        if tumor in ["Lymph-MCLL", "Lymph-UCLL"]:
-            tumor = "Lymph-CLL"
-        rank_file_i:pd.DataFrame = rank_file.loc[rank_file["tumor"] == tumor]
-        vaf:str = random.choices(rank_file_i.columns[1:], weights=rank_file_i.values[0][1:],k=1)[0]
-        donor_vafs.append(vaf)
-
-    return tuple(donor_vafs)
-
-def simulate_mut_vafs(tumor_list_f:tuple[str, ...], vaf_ranks_list:tuple[str, ...], counts_total_f:pd.Series, nit_list_f:tuple[float, ...]) -> dict: 
-
-    """
-    A function to simulate the VAF of each mutation
-    """
-    
-    def vaf_rank2float(case_mut_vafs_f:list[str]) -> list[float]:
-
-        """
-        Convert the VAF rank to a float value
-        """
-
-        vaf_ranges:np.ndarray = np.array([re.sub(r'[\[\)\]]', '', vaf).split(',') for vaf in case_mut_vafs_f], dtype=float).reshape(-1, 2)
-        final_vaf_list:list = np.round(np.random.uniform(vaf_ranges[:,0], vaf_ranges[:,1]), 2).tolist()
-
-        return(final_vaf_list)
-
-    prop_vaf_file:pd.DataFrame = pd.read_csv(f"/oncoGAN/trained_models/mutation_vaf_rank.tsv", sep='\t')
-    mut_vafs:dict = {}
-    for idx, (tumor, vaf_rank, n) in enumerate(zip(tumor_list_f, vaf_ranks_list, counts_total_f)):
-        if tumor in ["Lymph-MCLL", "Lymph-UCLL"]:
-            tumor = "Lymph-CLL"
-        case_prop_vaf_file:pd.DataFrame = prop_vaf_file.loc[prop_vaf_file["tumor"]==tumor, ['vaf_range', vaf_rank]]
-        case_mut_vafs:list[str] = random.choices(list(case_prop_vaf_file['vaf_range']), weights=list(case_prop_vaf_file[vaf_rank]), k=int(n))
-        case_mut_vafs_float:list[float] = vaf_rank2float(case_mut_vafs)
-        case_mut_vafs_float_nit:list[float] = [vaf*(1-nit_list_f[idx]) for vaf in case_mut_vafs_float]
-        mut_vafs[idx] = case_mut_vafs_float_nit
-    
-    return(mut_vafs)
-
 ########################
 # Complete simulations #
 ########################
@@ -1088,27 +1040,12 @@ def process_chunk(chunk_data:tuple[pd.DataFrame, np.ndarray, np.ndarray], refGen
     
     return tmp_donor_df_chunk
     
-def select_driver_mutations(tumor_list_f:tuple[str, ...], driver_profile_f:pd.DataFrame, refGenome:str) -> dict:
+def select_driver_mutations(tumor_list_f:tuple[str, ...], driver_profile_f:pd.DataFrame) -> dict:
 
     """
     Function to select the driver mutations based on the simulated driver profile"""
 
     driver_database:pd.DataFrame = pd.read_csv("/oncoGAN/trained_models/driver_profile/driver_mutations_database.csv", delimiter=',')
-
-    # Indels are in MAF format ('-' as reference or alternative), so they are converted to VCF format using the previous base as anchor
-    fasta = Fasta(refGenome, sequence_always_upper=True)
-    chrom_prefix:str = 'chr' if 'chr1' in fasta.keys() else ''
-    indels:pd.DataFrame = driver_database[(driver_database['ref'] == '-') | (driver_database['alt'] == '-')]
-    for row in indels.itertuples():
-        if row.ref == '-': # Insertion after 'start'
-            anchor:str = fasta[f"{chrom_prefix}{row.chrom}"][row.start-1].seq
-            driver_database.at[row.Index, 'ref'] = anchor
-            driver_database.at[row.Index, 'alt'] = anchor + row.alt
-        else: # Deletion starting at 'start'
-            anchor:str = fasta[f"{chrom_prefix}{row.chrom}"][row.start-2].seq
-            driver_database.at[row.Index, 'start'] = row.start - 1
-            driver_database.at[row.Index, 'ref'] = anchor + row.ref
-            driver_database.at[row.Index, 'alt'] = anchor
 
     # For each donor, get the simulated number of driver mutations from the real dataset
     driver_mutations:dict = {}
@@ -1566,6 +1503,8 @@ def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:
             # Load results (SimChA sample_id is the segment). The final karyotype of each clone is the one of its last segment
             last_segment:dict = clone_segments.groupby('Clone')['Segment'].last().to_dict()
             donor_cna:pd.DataFrame = pd.read_csv(f'{tmp_donor_results_dir}/copynumbers.tsv', sep='\t').drop(columns=['n_snvs'])
+            # SimChA cn_a and cn_b are the copies of each haplotype (H1 and H2), as in the VCF and SV files
+            donor_cna = donor_cna.rename(columns={'cn_a': 'cn_H1', 'cn_b': 'cn_H2'})
             donor_cna = donor_cna[donor_cna['sample_id'].isin(last_segment.values())]
             donor_cna['sample_id'] = donor_cna['sample_id'].map({segment: clone_id for clone_id, segment in last_segment.items()})
             donor_cna = donor_cna.rename(columns={'sample_id': 'clone'})
@@ -1605,21 +1544,21 @@ def global_cna_profile(cna_f:pd.DataFrame, clone_tree:pd.DataFrame) -> pd.DataFr
         # Common segments of all the clones (a new segment starts wherever a clone has a breakpoint)
         starts:np.ndarray = np.unique(chrom_cna['start'].to_numpy(dtype=int))
         ends:np.ndarray = np.append(starts[1:] - 1, chrom_cna['end'].max())
-        cn_a:np.ndarray = np.zeros(len(starts))
-        cn_b:np.ndarray = np.zeros(len(starts))
+        cn_h1:np.ndarray = np.zeros(len(starts))
+        cn_h2:np.ndarray = np.zeros(len(starts))
         for clone_id, clone_cna in chrom_cna.groupby('clone'):
             clone_cna = clone_cna.sort_values('start')
             i:np.ndarray = np.searchsorted(clone_cna['start'].to_numpy(dtype=int), starts, side='right') - 1
-            cn_a += cell_fraction[clone_id] * clone_cna['cn_a'].to_numpy(dtype=float)[i]
-            cn_b += cell_fraction[clone_id] * clone_cna['cn_b'].to_numpy(dtype=float)[i]
-        cn_a, cn_b = cn_a.round(3), cn_b.round(3)
+            cn_h1 += cell_fraction[clone_id] * clone_cna['cn_H1'].to_numpy(dtype=float)[i]
+            cn_h2 += cell_fraction[clone_id] * clone_cna['cn_H2'].to_numpy(dtype=float)[i]
+        cn_h1, cn_h2 = cn_h1.round(3), cn_h2.round(3)
 
         # Merge consecutive segments with the same copy number
         for k in range(len(starts)):
-            if rows and rows[-1]['chrom'] == chrom and rows[-1]['cn_a'] == cn_a[k] and rows[-1]['cn_b'] == cn_b[k]:
+            if rows and rows[-1]['chrom'] == chrom and rows[-1]['cn_H1'] == cn_h1[k] and rows[-1]['cn_H2'] == cn_h2[k]:
                 rows[-1]['end'] = ends[k]
             else:
-                rows.append({'chrom': chrom, 'start': starts[k], 'end': ends[k], 'cn_a': cn_a[k], 'cn_b': cn_b[k]})
+                rows.append({'chrom': chrom, 'start': starts[k], 'end': ends[k], 'cn_H1': cn_h1[k], 'cn_H2': cn_h2[k]})
 
     global_cna:pd.DataFrame = pd.DataFrame(rows)
     global_cna.insert(0, 'clone', 'global')
@@ -1755,15 +1694,15 @@ def update_vafs_cna(vcf_f:pd.DataFrame, events:pd.DataFrame, clone_tree:pd.DataF
 
     return (vcf_f, history_df)
 
-def plot_cna(cna_f:str, output_f:str) -> None:
+def plot_cna(cna_f:str, prefix_f:str) -> None:
 
     """
-    Function to plot the CNA profile of each donor
+    Function to plot the CNA profile of each clone, and the global profile (all the clones combined), of each donor
     """
 
     command:Sequence[str] = ['Rscript', '/oncoGAN/src/plot_CNA.R',
                              '--cna', cna_f,
-                             '--output', output_f]
+                             '--prefix', prefix_f]
     plot_result = subprocess.run(command)
 
 @click.group()
@@ -1833,18 +1772,6 @@ def availTumors(default_tumors_f:list[str]=default_tumors):
               is_flag=True,
               required=False,
               help="Transform the mutations to hg19. Default hg38")
-@click.option("--mut/--no-mut", "simulateMuts",
-              is_flag=True,
-              required=False,
-              default=True,
-              show_default=True,
-              help="Simulate mutations")
-@click.option("--CNA-SV/--no-CNA-SV", "simulateCNA_SV",
-              is_flag=True,
-              required=False,
-              default=True,
-              show_default=True,
-              help="Simulate CNA and SV events")
 @click.option("--plots/--no-plots", "savePlots",
               is_flag=True,
               required=False,
@@ -1867,7 +1794,7 @@ def availTumors(default_tumors_f:list[str]=default_tumors):
               required=False,
               default=True,
               show_default=True,
-              help="Add sequencing noise to the AF (reads sampled with '--depth' coverage) when simulating CNA-SV events. If not, the AF is the expected value from the copy number and clone structure")
+              help="Add sequencing noise to the AF (reads sampled with '--depth' coverage). If not, the AF is the expected value from the copy number and clone structure")
 @click.option("--depth", "depth",
               type=click.IntRange(min=1),
               default=60,
@@ -1876,7 +1803,7 @@ def availTumors(default_tumors_f:list[str]=default_tumors):
 @click.version_option(version=VERSION,
                       package_name="OncoGAN",
                       prog_name="OncoGAN")
-def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19, simulateMuts, simulateCNA_SV, savePlots, clones, saveSimcha, afNoise, depth):
+def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19, savePlots, clones, saveSimcha, afNoise, depth):
 
     """
     Command to simulate mutations (VCF), CNAs and SVs for different tumor types using a Flow-Matching Diffusion model
@@ -1922,111 +1849,79 @@ def oncoGAN(cpus, tumor, nCases, nit, template, refGenome, prefix, outDir, hg19,
     # Simulate sex
     sex:list[str] = simulate_sex(counts_tumor_tag)
     
-    if simulateMuts:
-        # Simulate mutational signatures (SBS and ID)
-        signatures:dict = simulate_signatures(counts)
-        
-        # Simulate genomic pattern profiles
-        genomic_patterns:pd.DataFrame = simulate_genomic_profile(counts_tumor_tag, counts_total, sex)
+    # Simulate mutational signatures (SBS and ID)
+    signatures:dict = simulate_signatures(counts)
+    
+    # Simulate genomic pattern profiles
+    genomic_patterns:pd.DataFrame = simulate_genomic_profile(counts_tumor_tag, counts_total, sex)
 
-        # Simulate driver profiles
-        driver_profiles:pd.DataFrame = simulate_driver_profile(counts_tumor_tag)
-        driver_mutations:dict = select_driver_mutations(counts_tumor_tag, driver_profiles, refGenome)
-        counts_drivers_total:pd.Series = counts_total + driver_profiles.sum(axis=1)
-        
-        # Simulate VAFs or leave them empty to be simulated depending on CNA status
-        mut_vafs:dict = {}
-        if not simulateCNA_SV:
-            # Simulate donor and mutations VAFs
-            donor_vaf_ranks:tuple[str, ...] = simulate_vaf_rank(counts_tumor_tag)
-            mut_vafs = simulate_mut_vafs(counts_tumor_tag, donor_vaf_ranks, counts_drivers_total, nit_list)
-        else:
-            mut_vafs = {idx: [0.0] * counts_drivers_total[idx] for idx in range(len(counts_tumor_tag))}
+    # Simulate driver profiles
+    driver_profiles:pd.DataFrame = simulate_driver_profile(counts_tumor_tag)
+    driver_mutations:dict = select_driver_mutations(counts_tumor_tag, driver_profiles)
+    counts_drivers_total:pd.Series = counts_total + driver_profiles.sum(axis=1)
+    
+    # VAFs are calculated later from the CNA status and the clonal structure
+    mut_vafs:dict = {idx: [0.0] * counts_drivers_total[idx] for idx in range(len(counts_tumor_tag))}
             
-    if simulateCNA_SV:
-        # Simulate CNA and SV profiles
-        simcha_dir_list:tuple[str, ...]|None = tuple(f"{outDir}/{tumor if tumor is not None else case_tumor}_{prefix_list[idx]}_simcha" for idx, case_tumor in enumerate(counts_tumor_tag)) if saveSimcha else None
-        cna_profile, sv_profile, clone_trees, clone_segments = simulate_cna_sv_profile(counts_tumor_tag, sex, hg19, prefix_list, clone_list, simcha_dir_list)
+    # Simulate CNA and SV profiles
+    simcha_dir_list:tuple[str, ...]|None = tuple(f"{outDir}/{tumor if tumor is not None else case_tumor}_{prefix_list[idx]}_simcha" for idx, case_tumor in enumerate(counts_tumor_tag)) if saveSimcha else None
+    cna_profile, sv_profile, clone_trees, clone_segments = simulate_cna_sv_profile(counts_tumor_tag, sex, hg19, prefix_list, clone_list, simcha_dir_list)
 
     # Assemble one donor at a time
     for idx, case_tumor in tqdm(enumerate(counts_tumor_tag), desc = "Donors"):
         output:str = f"{outDir}/{tumor if tumor is not None else case_tumor}_{prefix_list[idx]}"
         
-        if simulateMuts:
-            case_signatures:pd.DataFrame = signatures[idx].reset_index(drop=True)
-            case_genomic_pattern:pd.Series = genomic_patterns.iloc[idx]
-            case_driver_mutations:pd.Series = driver_mutations[idx].reset_index(drop=True)
-            case_mut_vafs:list[float] = mut_vafs[idx]
+        case_signatures:pd.DataFrame = signatures[idx].reset_index(drop=True)
+        case_genomic_pattern:pd.Series = genomic_patterns.iloc[idx]
+        case_driver_mutations:pd.Series = driver_mutations[idx].reset_index(drop=True)
+        case_mut_vafs:list[float] = mut_vafs[idx]
 
-            # Generate the chromosome and position of the mutations
-            case_genomic_positions:pd.DataFrame = assign_genomic_positions(case_signatures, case_genomic_pattern, refGenome, cpus)
+        # Generate the chromosome and position of the mutations
+        case_genomic_positions:pd.DataFrame = assign_genomic_positions(case_signatures, case_genomic_pattern, refGenome, cpus)
+    
+        # Create the VCF output 
+        case_vcf:pd.DataFrame = pd2vcf(case_genomic_positions, case_driver_mutations, case_mut_vafs, prefix=prefix_list[idx])
         
-            # Create the VCF output 
-            case_vcf:pd.DataFrame = pd2vcf(case_genomic_positions, case_driver_mutations, case_mut_vafs, prefix=prefix_list[idx])
-            
-            # Convert from hg19 to hg38
-            if not hg19:
-                case_vcf = hg19tohg38(case_vcf)
+        # Convert from hg19 to hg38
+        if not hg19:
+            case_vcf = hg19tohg38(case_vcf)
 
-        if simulateCNA_SV:
-            case_cna:pd.DataFrame = cna_profile[idx]
-            case_sv:pd.DataFrame = sv_profile[idx]
-            case_clones:pd.DataFrame = clone_trees[idx]
-            case_segments:pd.DataFrame = clone_segments[idx]
-
-            if simulateMuts:
-                case_nit:float = nit_list[idx]
-                case_vcf, case_event_history = update_vafs_cna(case_vcf, case_sv, case_clones, case_segments, case_nit, sex[idx], hg19, depth if afNoise else None)
+        # Update the VAFs with the CNA status and the clonal structure
+        case_cna:pd.DataFrame = cna_profile[idx]
+        case_sv:pd.DataFrame = sv_profile[idx]
+        case_clones:pd.DataFrame = clone_trees[idx]
+        case_segments:pd.DataFrame = clone_segments[idx]
+        case_nit:float = nit_list[idx]
+        case_vcf, case_event_history = update_vafs_cna(case_vcf, case_sv, case_clones, case_segments, case_nit, sex[idx], hg19, depth if afNoise else None)
         
         # Write the outputs
-        if simulateMuts and simulateCNA_SV:
-            with open(f"{output}.vcf", "w+") as out:
-                out.write("##fileformat=VCFv4.2\n")
-                out.write(f"##fileDate={date.today().strftime('%Y%m%d')}\n")
-                out.write(f"##source=OncoGAN-v{VERSION}\n")
-                out.write(f"##reference={'hg19' if hg19 else 'hg38'}\n")
-                out.write(f"##sex={sex[idx]}\n")
-                out.write(f"##purity={1 - nit_list[idx]:.2f}\n")
-                out.write('##INFO=<ID=MUTID,Number=A,Type=Integer,Description="Mutation ID">\n')
-                if afNoise:
-                    out.write('##INFO=<ID=AF,Number=A,Type=Float,Description="Allele frequency sampled from DP reads, given the expected one from the purity, the copy number and the cell fraction of each clone">\n')
-                    out.write('##INFO=<ID=DP,Number=A,Type=Integer,Description="Simulated sequencing depth at the mutation position">\n')
-                else:
-                    out.write('##INFO=<ID=AF,Number=A,Type=Float,Description="Expected allele frequency given the purity, the copy number and the cell fraction of each clone (without sampling noise)">\n')
-                out.write('##INFO=<ID=TA,Number=.,Type=String,Description="Total number of alleles at the mutation position in each clone that inherited the mutation (clone:alleles)">\n')
-                out.write('##INFO=<ID=AL,Number=.,Type=String,Description="Alleles carrying the mutation in each clone that inherited it (clone:alleles separated by |, or clone:. if the mutation was lost in that clone). H1 and H2 are the parental haplotypes, and each _dup<event_id> suffix is a copy made by that event in the _sv.tsv file">\n')
-                out.write('##INFO=<ID=CCF,Number=A,Type=Float,Description="Cancer cell fraction: fraction of tumor cells carrying the mutation (clones that inherited it, excluding those where it was lost)">\n')
-                out.write('##INFO=<ID=MS,Number=A,Type=String,Description="Mutation type or mutational signature assigned to each mutation. Available options are: SBS (single base substitution signature), DNP (dinucleotide polymorphism), TNP (trinucleotide polymorphism), ID (indel signature) and driver_* (driver mutation sampled from real donors)">\n')
-                out.write('##INFO=<ID=SBSCTX,Number=A,Type=String,Description="SBS96 context">\n')
-                out.write('##INFO=<ID=IDCTX,Number=A,Type=String,Description="Indel context">\n')
-                out.write('##INFO=<ID=HPR,Number=A,Type=String,Description="Homopolymer reference">\n')
-                out.write('##INFO=<ID=MHR,Number=A,Type=String,Description="Microhomology reference">\n')
-            case_vcf.to_csv(f"{output}.vcf", sep="\t", index=False, mode = "a")
-            case_cna.to_csv(f"{output}_cna.tsv", sep="\t", index=False)
-            case_sv.drop(columns=['segment']).to_csv(f"{output}_sv.tsv", sep="\t", index=False)
-            case_clones.to_csv(f"{output}_clones.tsv", sep="\t", index=False)
-            case_event_history.to_csv(f"{output}_events_order.tsv", sep="\t", index=False)
-        elif simulateMuts and not simulateCNA_SV:
-            with open(f"{output}.vcf", "w+") as out:
-                out.write("##fileformat=VCFv4.2\n")
-                out.write(f"##fileDate={date.today().strftime('%Y%m%d')}\n")
-                out.write(f"##source=OncoGAN-v{VERSION}\n")
-                out.write(f"##reference={'hg19' if hg19 else 'hg38'}\n")
-                out.write(f"##sex={sex[idx]}\n")
-                out.write(f"##purity={1 - nit_list[idx]:.2f}\n")
-                out.write('##INFO=<ID=MUTID,Number=A,Type=Integer,Description="Mutation ID">\n')
-                out.write('##INFO=<ID=AF,Number=A,Type=Float,Description="Allele Frequency">\n')
-                out.write('##INFO=<ID=MS,Number=A,Type=String,Description="Mutation type or mutational signature assigned to each mutation. Available options are: SBS (single base substitution signature), DNP (dinucleotide polymorphism), TNP (trinucleotide polymorphism), ID (indel signature) and driver_* (driver mutation sampled from real donors)">\n')
-                out.write('##INFO=<ID=SBSCTX,Number=A,Type=String,Description="SBS96 context">\n')
-                out.write('##INFO=<ID=IDCTX,Number=A,Type=String,Description="Indel context">\n')
-                out.write('##INFO=<ID=HPR,Number=A,Type=String,Description="Homopolymer reference">\n')
-                out.write('##INFO=<ID=MHR,Number=A,Type=String,Description="Microhomology reference">\n')
-            case_vcf.to_csv(f"{output}.vcf", sep="\t", index=False, mode = "a")
-        elif not simulateMuts and simulateCNA_SV:
-            case_cna.to_csv(f"{output}_cna.tsv", sep="\t", index=False)
-            case_sv.drop(columns=['segment']).to_csv(f"{output}_sv.tsv", sep="\t", index=False)
-            case_clones.to_csv(f"{output}_clones.tsv", sep="\t", index=False)
+        with open(f"{output}.vcf", "w+") as out:
+            out.write("##fileformat=VCFv4.2\n")
+            out.write(f"##fileDate={date.today().strftime('%Y%m%d')}\n")
+            out.write(f"##source=OncoGAN-v{VERSION}\n")
+            out.write(f"##reference={'hg19' if hg19 else 'hg38'}\n")
+            out.write(f"##sex={sex[idx]}\n")
+            out.write(f"##purity={1 - nit_list[idx]:.2f}\n")
+            out.write('##INFO=<ID=MUTID,Number=A,Type=Integer,Description="Mutation ID">\n')
+            if afNoise:
+                out.write('##INFO=<ID=AF,Number=A,Type=Float,Description="Allele frequency sampled from DP reads, given the expected one from the purity, the copy number and the cell fraction of each clone">\n')
+                out.write('##INFO=<ID=DP,Number=A,Type=Integer,Description="Simulated sequencing depth at the mutation position">\n')
+            else:
+                out.write('##INFO=<ID=AF,Number=A,Type=Float,Description="Expected allele frequency given the purity, the copy number and the cell fraction of each clone (without sampling noise)">\n')
+            out.write('##INFO=<ID=TA,Number=.,Type=String,Description="Total number of alleles at the mutation position in each clone that inherited the mutation (clone:alleles)">\n')
+            out.write('##INFO=<ID=AL,Number=.,Type=String,Description="Alleles carrying the mutation in each clone that inherited it (clone:alleles separated by |, or clone:. if the mutation was lost in that clone). H1 and H2 are the parental haplotypes, and each _dup<event_id> suffix is a copy made by that event in the _sv.tsv file">\n')
+            out.write('##INFO=<ID=CCF,Number=A,Type=Float,Description="Cancer cell fraction: fraction of tumor cells carrying the mutation (clones that inherited it, excluding those where it was lost)">\n')
+            out.write('##INFO=<ID=MS,Number=A,Type=String,Description="Mutation type or mutational signature assigned to each mutation. Available options are: SBS (single base substitution signature), DNP (dinucleotide polymorphism), TNP (trinucleotide polymorphism), ID (indel signature) and driver_* (driver mutation sampled from real donors)">\n')
+            out.write('##INFO=<ID=SBSCTX,Number=A,Type=String,Description="SBS96 context">\n')
+            out.write('##INFO=<ID=IDCTX,Number=A,Type=String,Description="Indel context">\n')
+            out.write('##INFO=<ID=HPR,Number=A,Type=String,Description="Homopolymer reference">\n')
+            out.write('##INFO=<ID=MHR,Number=A,Type=String,Description="Microhomology reference">\n')
+        case_vcf.to_csv(f"{output}.vcf", sep="\t", index=False, mode = "a")
+        case_cna.to_csv(f"{output}_cna.tsv", sep="\t", index=False)
+        case_sv.drop(columns=['segment']).to_csv(f"{output}_sv.tsv", sep="\t", index=False)
+        case_clones.to_csv(f"{output}_clones.tsv", sep="\t", index=False)
+        case_event_history.to_csv(f"{output}_events_order.tsv", sep="\t", index=False)
         
         # Plot CNA profile
-        if simulateCNA_SV and savePlots:
-            plot_cna(f"{output}_cna.tsv", f"{output}_cna_profile.png")
+        if savePlots:
+            plot_cna(f"{output}_cna.tsv", f"{output}_cna_profile")

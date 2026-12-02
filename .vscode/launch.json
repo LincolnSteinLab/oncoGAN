@@ -18,56 +18,6 @@
       "python": "/opt/conda/bin/python3.10"
     },
     {
-      "name": "DevContainer - OncoGAN - Muts",
-      "type": "debugpy",
-      "request": "launch",
-      "console": "integratedTerminal",
-      "justMyCode": true,
-      "program": "/oncoGAN/src/launcher.py",
-      "args": [
-        "vcfGANerator",
-        "-n", "1",
-        "--tumor", "Breast-AdenoCa",
-        "-r", "/reference/hs37d5.fa",
-        "--no-CNA-SV",
-        "--outDir", "/workspace/test/results"
-      ],
-      "python": "/opt/conda/bin/python3.10"
-    },
-    {
-      "name": "DevContainer - OncoGAN - Muts (template)",
-      "type": "debugpy",
-      "request": "launch",
-      "console": "integratedTerminal",
-      "justMyCode": true,
-      "program": "/oncoGAN/src/launcher.py",
-      "args": [
-        "vcfGANerator",
-        "--template", "/workspace/test/template_test.csv",
-        "-r", "/reference/hs37d5.fa",
-        "--no-CNA-SV",
-        "--outDir", "/workspace/test/results",
-      ],
-      "python": "/opt/conda/bin/python3.10"
-    },
-    {
-      "name": "DevContainer - OncoGAN - CNA/SV",
-      "type": "debugpy",
-      "request": "launch",
-      "console": "integratedTerminal",
-      "justMyCode": true,
-      "program": "/oncoGAN/src/launcher.py",
-      "args": [
-        "vcfGANerator",
-        "-n", "1",
-        "--tumor", "CNS-PiloAstro",
-        "-r", "/reference/hs37d5.fa",
-        "--no-mut",
-        "--outDir", "/workspace/test/results"
-      ],
-      "python": "/opt/conda/bin/python3.10"
-    },
-    {
       "name": "DevContainer - trainCaloForest",
       "type": "debugpy",
       "request": "launch",
