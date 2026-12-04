@@ -246,14 +246,15 @@ def dae_reconstruction(z:pd.DataFrame, dae_model:Literal['genomic_profile']) -> 
     # Serialize the latent space
     z_serialized:bytes = pickle.dumps(z)
 
-    # Run the reconstruction in another environment
-    command:Sequence[str] = ['micromamba', 'run', '-n', 'dae',
-                    'python3', '/oncoGAN/src/dae_reconstruction.py',
+    # Run the reconstruction with the Python of the 'dae' environment (not 'micromamba run', which needs a writable cache directory that can be owned by another user in shared /tmp folders)
+    command:Sequence[str] = ['/opt/conda/envs/dae/bin/python3', '/oncoGAN/src/dae_reconstruction.py',
                     '--model', f'{dae_model}']
     reconstructed_serialized = subprocess.run(command,
                                               input=z_serialized,
                                               capture_output=True)
-    
+    if reconstructed_serialized.returncode != 0:
+        raise RuntimeError(f"DAE reconstruction failed: {reconstructed_serialized.stderr.decode(errors='replace')[-1000:]}")
+
     # Load the results
     reconstructed:dict = pickle.loads(reconstructed_serialized.stdout)
     reconstructed_df:pd.DataFrame = pd.DataFrame(reconstructed['df'], columns=reconstructed['columns'])
