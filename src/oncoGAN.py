@@ -1517,6 +1517,7 @@ def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:
             donor_cna = donor_cna.rename(columns={'sample_id': 'clone'})
             donor_cna.insert(0, 'sample_id', prefix_list_f[idx])
             donor_cna['tumor'] = tumor
+            donor_cna = merge_cna_segments(donor_cna)
             donor_cna = pd.concat([donor_cna.astype(object), global_cna_profile(donor_cna, clone_tree).astype(object)], ignore_index=True)
             # Each event is carried by the clones of its segment (the segment is only used to annotate the mutations, and it is not saved)
             donor_sv:pd.DataFrame = pd.read_csv(f'{tmp_donor_results_dir}/events.tsv', sep='\t')
@@ -1536,6 +1537,22 @@ def simulate_cna_sv_profile(tumor_list_f:tuple[str, ...], sex_f:list[str], hg19:
             segments[idx] = clone_segments
 
     return (cna, sv, clones, segments)
+
+def merge_cna_segments(cna_f:pd.DataFrame) -> pd.DataFrame:
+
+    """
+    Function to merge consecutive segments of the same clone and chromosome with the same copy number. SimChA splits the genome at every breakpoint of the clone karyotype, even when the copy number does not change between both sides (e.g. inversions or translocations)
+    """
+
+    previous:pd.DataFrame = cna_f.shift()
+    new_segment:pd.Series = ((cna_f['clone'] != previous['clone']) |
+                             (cna_f['chrom'] != previous['chrom']) |
+                             (cna_f['start'] != previous['end'] + 1) |
+                             (cna_f['cn_H1'] != previous['cn_H1']) |
+                             (cna_f['cn_H2'] != previous['cn_H2']))
+    merged_cna:pd.DataFrame = cna_f.groupby(new_segment.cumsum(), sort=False).agg({col: 'last' if col == 'end' else 'first' for col in cna_f.columns})
+
+    return merged_cna.reset_index(drop=True)
 
 def global_cna_profile(cna_f:pd.DataFrame, clone_tree:pd.DataFrame) -> pd.DataFrame:
 
