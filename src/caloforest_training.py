@@ -9,11 +9,9 @@ import click
 import traceback
 import json
 import pickle
-import torch
 import numpy as np
 import pandas as pd
 
-from caloforest.writer import get_writer
 from caloforest.forest_diffusion import ForestModel
 
 # CLI options
@@ -46,10 +44,12 @@ def TrainCaloForest(csv, config, prefix):
     if cfg["ycond"] and cfg["ylabel"] is None:
         raise ValueError('ylabel cannot be null when ycond is true in the config.json file')
 
-    # Set up writer functions
+    # Set up writer functions (imported here, as torch, since importing torch starts its threads with all the cores of the machine before OncoGAN can limit them to the requested CPUs)
+    from caloforest.writer import get_writer
     writer = get_writer(os.path.basename(csv).rstrip('.csv'), cfg=cfg)
 
     # Seeds
+    import torch
     np.random.seed(seed=cfg["seed"])
     torch.manual_seed(cfg["seed"]) # torch is only used for calorimeter evaluation
     torch.cuda.manual_seed(cfg["seed"])

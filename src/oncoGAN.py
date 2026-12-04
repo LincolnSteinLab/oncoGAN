@@ -25,6 +25,7 @@ from typing import Literal, NamedTuple, Sequence
 from datetime import date, datetime
 from liftover import ChainFile
 from tqdm import tqdm
+from threadpoolctl import threadpool_limits
 from pyfaidx import Fasta
 import pyranges as pr
 from cna_annotation import TumorGenome, norm_chr
@@ -1145,8 +1146,8 @@ def assign_genomic_positions(signatures_f:pd.DataFrame, genomic_pattern_f:pd.Ser
             chunked_args:list[tuple[pd.DataFrame, np.ndarray, np.ndarray]] = list(zip(donor_df_chunks, chrom_chunks, pos_chunks))
             pool_args:list[tuple[tuple[pd.DataFrame, np.ndarray, np.ndarray], str, int]] = [(arg, refGenome, while_round) for arg in chunked_args]
 
-            # Multiprocessing
-            with Pool(cpus) as pool:
+            # Multiprocessing (one thread per process, so they don't use more than the requested CPUs)
+            with Pool(cpus, initializer=threadpool_limits, initargs=(1,)) as pool:
                 results:list[pd.DataFrame] = pool.starmap(process_chunk, pool_args)
             tmp_donor_df:pd.DataFrame = pd.concat(results)
         else:
@@ -1839,7 +1840,12 @@ def oncoGAN(cpus, tumor, nCases, nit, template, mutProfiles, refGenome, prefix, 
     """
     
     # set_start_method("spawn", force=True) #For debugging in VSCode
-    
+
+    # Use only the requested CPUs. If not, Calo-Forest models (joblib and xgboost) and the DAE model (torch, run in a subprocess) use all the cores of the machine, which slows down the simulation in shared HPC nodes
+    os.environ['LOKY_MAX_CPU_COUNT'] = str(cpus)
+    os.environ['OMP_NUM_THREADS'] = str(cpus)
+    threadpool_limits(cpus)
+
     # Check that CLI parameters are correct
     if tumor is None and template is None:
         raise click.UsageError("You must provide either a tumor type using the '--tumor' option or a template using the '--template' option. Run 'availTumors' subcommand to check the list of available tumors that can be simulated.")
